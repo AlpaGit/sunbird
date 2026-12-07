@@ -7,6 +7,9 @@
 //! installs Discord and the prerelease loader together: on Windows and Linux
 //! Sunbird offers the download, on macOS Discord's own updater has to. Going
 //! back to Stable always works and never downgrades Discord.
+//!
+//! A prerelease start compares the installed Discord with prerelease's pin
+//! too, and asks once per pin in a banner that stays until closed.
 
 use std::{
    sync::{
@@ -15,15 +18,23 @@ use std::{
       PoisonError,
    },
    thread,
+   time::Duration,
 };
 
 use phoenix_runtime::update::Channel;
 
-use crate::discord_pins::{
-   self,
-   Pin,
-   Pins,
-   parts,
+use crate::{
+   discord_pins::{
+      self,
+      Pin,
+      Pins,
+      parts,
+   },
+   notices::{
+      self,
+      Notice,
+      NoticeAction,
+   },
 };
 
 /// The tag of the switch's OS notification, whose presses
@@ -31,8 +42,18 @@ use crate::discord_pins::{
 pub const TAG: &str = "channel-gate";
 const DOWNLOAD: &str = "download";
 const CANCEL: &str = "cancel";
+/// In Sunbird's home, the last prerelease pin a start asked to download.
+/// Apart from `discord_prompt`'s record, so a stable offer never hides it.
+const PROMPTED: &str = "discord-prerelease.prompted";
+/// In Sunbird's home, the last prerelease pin a start warned was older than
+/// the installed Discord.
+const WARNED: &str = "discord-prerelease.warned";
 const INSTALL_DISCORD: &str = "curl -fsSL https://assets.sunbird.tools/plugins/install-discord.sh \
                                | sh -s -- --channel prerelease";
+/// Discord's warning yellow.
+const WARNING: u32 = 0xFFF0_B232;
+/// How long a start's banner waits for the overlay hook.
+const BANNER_WAIT: Duration = Duration::from_secs(60);
 
 /// How this Discord gets the build a channel needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -477,6 +498,196 @@ fn back_to_stable(generation: u64) {
    advance(generation, gate);
 }
 
+/// What a prerelease start finds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Startup {
+   /// Discord is prerelease's pin, or there is nothing to compare.
+   Current,
+   /// Older than the pin, `previous` included.
+   Older(Pin),
+   /// Newer than the pin, or a version that doesn't read as one.
+   Untested { installed: String, pin: String },
+}
+
+/// Compares `installed` with prerelease's pin.
+#[must_use]
+pub fn startup(installed: Option<&str>, pins: &Pins) -> Startup {
+   let (Some(pin), Some(installed)) = (&pins.pin, installed) else {
+      return Startup::Current;
+   };
+   let Some(pinned) = parts(&pin.version) else {
+      return Startup::Current;
+   };
+   match parts(installed) {
+      Some(installed) if installed == pinned => Startup::Current,
+      Some(installed) if installed < pinned => Startup::Older(pin.clone()),
+      _ => {
+         Startup::Untested {
+            installed: installed.to_owned(),
+            pin:       pin.version.clone(),
+         }
+      },
+   }
+}
+
+/// Whether this start runs or will update from prerelease.
+#[must_use]
+pub fn on_prerelease() -> bool {
+   Channel::of_build() == Channel::Prerelease
+      || phoenix_runtime::update::channel() == Channel::Prerelease
+}
+
+/// Checks the installed Discord against prerelease's pin at startup, and
+/// asks or warns once per pin. Offline, it only logs. Blocks on the network.
+pub fn check_on_start() {
+   let pins = match discord_pins::fetch_for(Channel::Prerelease) {
+      Ok(pins) => pins,
+      Err(err) => {
+         log::info!("prerelease discord check: {err}");
+         return;
+      },
+   };
+   // Brings the Updater tab's Discord row up to date without its own offer.
+   #[cfg(any(windows, target_os = "linux"))]
+   let _ = crate::discord_update::check_here();
+   let installed = crate::discord_version::installed();
+   match startup(installed.as_deref(), &pins) {
+      Startup::Current => {},
+      Startup::Older(pin) => {
+         log::warn!(
+            "prerelease discord check: running {}, prerelease needs {}",
+            installed.as_deref().unwrap_or("?"),
+            pin.version
+         );
+         if discord_pins::once_per_pin(PROMPTED, &pin.version) {
+            show(older_notice(&pin, installed.as_deref().unwrap_or("?")));
+         }
+      },
+      Startup::Untested { installed, pin } => {
+         log::warn!("prerelease discord check: running {installed}, tested with {pin}");
+         if discord_pins::once_per_pin(WARNED, &pin) {
+            show(untested_notice(&installed, &pin));
+         }
+      },
+   }
+}
+
+fn sticky(title: &str, body: &str, actions: Vec<NoticeAction>) -> Notice {
+   Notice {
+      accent: Some(WARNING),
+      duration: None,
+      actions,
+      ..Notice::plain("Sunbird", title, Some(body))
+   }
+}
+
+/// Shows `notice` until it is closed, or as an OS notification when banners
+/// can't draw on this build.
+fn show(notice: Notice) {
+   let (title, body) = (notice.title.clone(), notice.body.clone());
+   if notices::show_when_ready(notice, BANNER_WAIT).is_none() {
+      let body = format!(
+         "{} Open User Settings -> Sunbird -> Updater.",
+         body.unwrap_or_default()
+      );
+      phoenix_ui_desktop::notify(&title, Some(&body));
+   }
+}
+
+fn older_notice(pin: &Pin, installed: &str) -> Notice {
+   let switch_back = NoticeAction::new("Switch to Stable", false, switch_to_stable);
+   let updater = updater();
+   if updater == Updater::Sunbird && is_staged(&pin.version) {
+      return sticky(
+         &format!("Sunbird Prerelease needs Discord {}", pin.version),
+         "It's downloaded. Restart Discord to install it, or switch back to Stable.",
+         vec![NoticeAction::new("Restart", true, restart_for_discord), switch_back],
+      );
+   }
+   if updater != Updater::Sunbird {
+      return sticky(
+         &format!("Sunbird Prerelease needs Discord {}", pin.version),
+         &format!(
+            "Discord {installed} is installed. {} Or switch back to Stable.",
+            update_first(updater, &pin.version)
+         ),
+         vec![switch_back],
+      );
+   }
+   let download = {
+      let pin = pin.clone();
+      NoticeAction::new("Download", true, move || download_for_start(pin.clone()))
+   };
+   sticky(
+      &format!(
+         "Sunbird Prerelease needs Discord {} ({:.0} MB)",
+         pin.version,
+         pin.mb()
+      ),
+      &format!(
+         "Discord {installed} is installed, and this prerelease is tested with {}. Download \
+          it, or switch back to Stable.",
+         pin.version
+      ),
+      vec![download, switch_back],
+   )
+}
+
+fn untested_notice(installed: &str, pin: &str) -> Notice {
+   let failed = crate::health::snapshot().feature_failures().len();
+   let patches = match failed {
+      0 => String::new(),
+      1 => " 1 patch is off on this Discord build.".to_owned(),
+      n => format!(" {n} patches are off on this Discord build."),
+   };
+   sticky(
+      &format!("Discord {installed} isn't tested with this prerelease"),
+      &format!("Some features may be off. Sunbird Prerelease is tested with Discord {pin}.{patches}"),
+      Vec::new(),
+   )
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn download_for_start(pin: Pin) {
+   use crate::discord_update;
+   if discord_update::busy() {
+      phoenix_ui_desktop::toast("A Discord download is already running.");
+      return;
+   }
+   crate::discord_prompt::follow();
+   if !discord_update::download_distro(discord_update::Distro::pinned(pin, None)) {
+      phoenix_ui_desktop::toast("A Discord download is already running.");
+   }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn download_for_start(_pin: Pin) {}
+
+fn restart_for_discord() {
+   #[cfg(any(windows, target_os = "linux"))]
+   crate::discord_update::restart();
+}
+
+/// Saves stable from a start's banner, and offers the restart that puts
+/// the stable loader back.
+fn switch_to_stable() {
+   if let Err(err) = crate::config::save_channel(Channel::Stable) {
+      phoenix_ui_desktop::toast(&not_saved(&err));
+      return;
+   }
+   discard_staged();
+   start(Gate::Idle);
+   crate::settings::refresh();
+   show(Notice {
+      accent: None,
+      ..sticky(
+         "Sunbird goes back to Stable when Discord restarts",
+         "The launcher puts the stable loader back.",
+         vec![NoticeAction::new("Restart", true, crate::restart_after_update)],
+      )
+   });
+}
+
 #[cfg(test)]
 mod tests {
    use super::*;
@@ -589,5 +800,29 @@ mod tests {
          Verdict::Switch
       );
       assert_eq!(to_stable(None, Ok(&pins), Updater::Unmanaged), Verdict::Switch);
+   }
+
+   #[test]
+   fn prerelease_start_compares_with_the_pin() {
+      let pins = pins("2.0.100825");
+      assert_eq!(startup(Some("2.0.100825"), &pins), Startup::Current);
+      // `previous` is older than the pin too.
+      assert_eq!(
+         startup(Some("0.1.0.2498"), &pins),
+         Startup::Older(pins.pin.clone().unwrap())
+      );
+      assert_eq!(
+         startup(Some("2.0.100900"), &pins),
+         Startup::Untested {
+            installed: "2.0.100900".to_owned(),
+            pin:       "2.0.100825".to_owned(),
+         }
+      );
+      assert!(matches!(
+         startup(Some("2.0.x"), &pins),
+         Startup::Untested { .. }
+      ));
+      assert_eq!(startup(None, &pins), Startup::Current);
+      assert_eq!(startup(Some("0.1.0.2498"), &Pins::default()), Startup::Current);
    }
 }

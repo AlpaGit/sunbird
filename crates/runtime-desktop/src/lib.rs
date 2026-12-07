@@ -1292,6 +1292,7 @@ impl Platform for Desktop {
                round: picture.round,
             }
          }),
+         actions:   Vec::new(),
       });
       if shown.is_none() {
          phoenix_ui_desktop::notify(title, body);

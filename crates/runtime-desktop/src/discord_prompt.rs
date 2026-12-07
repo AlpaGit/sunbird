@@ -8,7 +8,6 @@
 //! buttons.
 
 use std::{
-   fs,
    sync::{
       Mutex,
       PoisonError,
@@ -32,7 +31,7 @@ use phoenix_ui_desktop::{
 use crate::{
    discord_pins::{
       SUNBIRD,
-      parts,
+      once_per_pin,
    },
    discord_update::{
       self,
@@ -94,29 +93,9 @@ pub fn follow() {
    *LAST_STEP.lock().unwrap_or_else(PoisonError::into_inner) = None;
 }
 
-/// Whether to offer `pinned` to someone last offered `last`: the first time,
-/// and after that only for a newer pin, so neither a restart nor a pin that
-/// went back asks again.
-#[must_use]
-pub fn should_prompt(last: Option<&str>, pinned: &str) -> bool {
-   let Some(pinned) = parts(pinned) else {
-      return false;
-   };
-   last.and_then(parts).is_none_or(|last| pinned > last)
-}
-
-/// Offers `distro` unless it or a newer build was offered before. The offer
-/// is recorded first, so a failure past that never asks on every start.
+/// Offers `distro` unless it or a newer build was offered before.
 pub fn offer(distro: &Distro) {
-   let Some(path) = phoenix_runtime::state().map(|state| state.home.join(PROMPTED)) else {
-      return;
-   };
-   let last = fs::read_to_string(&path).ok();
-   if !should_prompt(last.as_deref().map(str::trim), &distro.version) {
-      return;
-   }
-   if let Err(err) = fs::write(&path, &distro.version) {
-      log::warn!("discord update: {}: {err}", path.display());
+   if !once_per_pin(PROMPTED, &distro.version) {
       return;
    }
    let title = format!("Discord update for Sunbird {SUNBIRD}");
@@ -242,26 +221,5 @@ fn banner(title: &str, body: &str) {
    };
    if notices::show(notice).is_none() {
       phoenix_ui_desktop::notify(title, Some(body));
-   }
-}
-
-#[cfg(test)]
-mod tests {
-   use super::*;
-
-   #[test]
-   fn prompts_once_per_pinned_build() {
-      assert!(should_prompt(None, "2.0.100825"));
-      // Prompted for this build already, on this start or an earlier one.
-      assert!(!should_prompt(Some("2.0.100825"), "2.0.100825"));
-      // A pin that went back to an older build doesn't ask again.
-      assert!(!should_prompt(Some("2.0.100825"), "0.1.0.2498"));
-      // A newer pin does.
-      assert!(should_prompt(Some("0.1.0.2498"), "2.0.100825"));
-      assert!(should_prompt(Some("2.0.100825"), "2.0.100900"));
-      // A record that doesn't read is no record; a pin that doesn't read is
-      // never offered.
-      assert!(should_prompt(Some("garbage"), "2.0.100825"));
-      assert!(!should_prompt(None, "2.0.x"));
    }
 }

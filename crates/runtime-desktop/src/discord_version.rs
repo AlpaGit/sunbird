@@ -22,6 +22,11 @@ const WARNING: u32 = 0xFFF0_B232;
 pub fn check() {
    #[cfg(target_os = "linux")]
    record_appimage();
+   // Prerelease asks for its own pin, whatever stable offered before.
+   if crate::channel_gate::on_prerelease() {
+      crate::channel_gate::check_on_start();
+      return;
+   }
    #[cfg(any(windows, target_os = "linux"))]
    if crate::discord_update::offer_on_start() {
       return;
@@ -81,6 +86,7 @@ pub fn check() {
       duration:  None,
       pressable: false,
       picture:   None,
+      actions:   Vec::new(),
    };
    if notices::show(notice).is_none() {
       phoenix_ui_desktop::notify(title, Some(&body));
