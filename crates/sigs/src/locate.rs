@@ -1483,17 +1483,15 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
-      name:     "ready session",
+      name:     "ready source",
       families: DESKTOP,
       run:      |ix| {
          let parse = ready_parse(ix)?;
-         let session = ready::ready_session(ix, &parse)?;
+         let source = ready::ready_source(ix, ready::ready_text(ix, &parse)?)?;
          Ok(format!(
-            "{} (kind +{:#x} = {}, raw +{:#x})",
-            hookable(ix, session.func)?,
-            session.kind,
-            session.raw_kind,
-            session.raw
+            "{} (text {})",
+            hookable(ix, source.handler)?,
+            hookable(ix, source.text)?
          ))
       },
    },
