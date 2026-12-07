@@ -595,13 +595,17 @@ pub const LOCATORS: &[Locator] = &[
       run:      |ix| {
          fields::text_fields(ix).map(|found| {
             format!(
-               "single={:#x}, multi={:#x}, ti={:#x}, ta={:#x}, get={:#x}, set={:#x} {:x?}",
+               "single={:#x}, multi={:#x}, ti={:#x}, ta={:#x}, get={:#x}, set={:#x}{} {:x?}",
                found.cx_new_single,
                found.cx_new_multiline,
                found.text_input_new,
                found.text_area_new,
                found.text_get,
                found.set_value,
+               match found.set_value_arg {
+                  fields::ValueArg::Borrowed => "",
+                  fields::ValueArg::Promoted => " (data, len)",
+               },
                found.layout,
             )
          })
