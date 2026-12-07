@@ -835,8 +835,8 @@ fn named<'a>(
 /// `nav/settings/user/host/load.rs`, reads the page byte early, and at least
 /// three page setters call it right after storing it.
 ///
-/// The setters a sidebar row runs store and call unconditionally, so clicking
-/// the page already shown calls it too.
+/// Before 2.0.100825 the setters a sidebar row runs stored and called it
+/// unconditionally, so clicking the page already shown called it too.
 pub fn settings_page_changed(ix: &Index<'_>, page_offset: usize) -> Found<usize> {
    // The read is instruction 20 on Win64, after the frame and two field loads,
    // and 46 on newer Linux x64 builds.
@@ -874,6 +874,105 @@ pub fn settings_page_changed(ix: &Index<'_>, page_offset: usize) -> Found<usize>
       .map(|handler| handler.start)
       .collect::<Vec<_>>();
    one("settings page-changed handler", &found)
+}
+
+/// Discord's page setter and the select a sidebar row runs before it.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct PageSelect {
+   /// `fn(state: &mut HostState, page: u8, cx: &mut Context<HostState>)`,
+   /// which stores the page and runs the page-changed handler.
+   pub setter: usize,
+   /// `fn(state, page: u8, cx) -> u8`, which every row click runs with its
+   /// page, the one already shown too, and whose answer decides whether its
+   /// caller runs `setter`.
+   pub select: usize,
+}
+
+/// Discord's page setter and the select its callers gate it on.
+///
+/// The setter is the one caller of the page-changed handler (`changed`) that
+/// stores its second argument into its first at the page offset and that a
+/// select gates. The select is the last call before a call of the setter,
+/// followed by a compare and a branch.
+pub fn settings_page_select(
+   ix: &Index<'_>,
+   page_offset: usize,
+   changed: usize,
+) -> Found<PageSelect> {
+   // The store opens the setter on every build seen.
+   const HEAD: usize = 16;
+   // The select's call, compare and branch, and the setter's arguments.
+   const REACH: usize = 12;
+
+   let offset = isize::try_from(page_offset).map_err(|err| err.to_string())?;
+   let (state, page) = (
+      ix.isa.arg(0).ok_or("no state register")?,
+      ix.isa.arg(1).ok_or("no page register")?,
+   );
+   let mut setters = ix
+      .func(changed)?
+      .callers()
+      .iter()
+      .filter(|func| {
+         func.flat_steps().iter().take(HEAD).any(|step| {
+            matches!(step.op, Op::Store { value: Value::Reg(value), base, offset: at, size: 1 }
+               if value == page && base == state && at == offset)
+         })
+      })
+      .map(|func| func.start)
+      .collect::<Vec<_>>();
+   setters.sort_unstable();
+   setters.dedup();
+   // 2498 has a second setter, which stores the page and runs the handler
+   // alone, and nothing gates it on a select.
+   let mut gated = Vec::new();
+   for setter in setters {
+      let selects = page_selects(ix, setter, REACH)?;
+      if !selects.is_empty() {
+         gated.push((setter, selects));
+      }
+   }
+   let [(setter, selects)] = <[_; 1]>::try_from(gated)
+      .map_err(|gated| format!("settings page setter matched {} times", gated.len()))?;
+   Ok(PageSelect {
+      setter,
+      select: only(selects, "settings page select")?,
+   })
+}
+
+/// The calls `setter`'s callers make right before calling it, within `reach`
+/// steps, whose answer they compare and branch on.
+fn page_selects(ix: &Index<'_>, setter: usize, reach: usize) -> Found<Vec<usize>> {
+   let mut selects = Vec::new();
+   for caller in ix.func(setter)?.callers().iter() {
+      let steps = caller.flat_steps();
+      for (at, _) in steps
+         .iter()
+         .enumerate()
+         .filter(|(_, step)| step.op == Op::Call(setter))
+      {
+         let from = at.saturating_sub(reach);
+         let Some(call) = steps[from..at]
+            .iter()
+            .rposition(|step| matches!(step.op, Op::Call(_)))
+            .map(|call| from + call)
+         else {
+            continue;
+         };
+         // The answer is copied or narrowed (arm64's `and w, w0, #0xff`)
+         // before the compare, so any compare after the call counts.
+         let compared = steps[call + 1..at]
+            .iter()
+            .any(|step| matches!(step.op, Op::Cmp { .. }));
+         let branched = steps[call + 1..at]
+            .iter()
+            .any(|step| matches!(step.op, Op::Branch(_)));
+         if let (true, true, Op::Call(target)) = (compared, branched, steps[call].op) {
+            selects.extend(caller.through_outlined(target));
+         }
+      }
+   }
+   Ok(selects)
 }
 
 /// The client's own message deletes, found from the `MESSAGE_DELETE` handler.

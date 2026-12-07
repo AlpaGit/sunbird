@@ -9,17 +9,21 @@
 //! 2. The sidebar's entry push gets a **Sunbird Settings** category with native
 //!    rows built by Log Out's constructor, inserted after Experience, and
 //!    `host::section` (the one loader of the Privacy and Notifications pages'
-//!    loading ids) draws
-//!    [`gpui::render_sunbird_page`] instead of the active page while Sunbird is
-//!    open.
-//! 3. Discord's page-changed handler, which the page setters a sidebar row runs
-//!    call after storing the page (even when it stays the same), closes
-//!    Sunbird, so any sidebar row leaves it.
+//!    loading ids) draws [`gpui::render_sunbird_page`] instead of the active
+//!    page while Sunbird is open.
+//! 3. A Sunbird row selects page 24 (`Other -> Phoenix`) through Discord's page
+//!    setter, which draws through `host::section` where 2.0.100825's Account
+//!    pages draw through their own view. A click has no `HostState` to hand the
+//!    setter, so the sidebar render it redraws, which Discord runs inside
+//!    `HostState`'s update with its `Context`, calls it.
+//! 4. Discord's page-changed handler closes Sunbird on every page change but
+//!    that one, and the select every sidebar row's click runs with its page
+//!    (the one already shown too) closes it first. Settings select Account each
+//!    time they open, which closes Sunbird too.
 //!
-//! The active page byte is never written: no page id is free (every value in
-//! `0..30` is a real page, and over a thousand sites read the byte). While
+//! Sunbird never writes the page byte itself; only Discord's setter does. While
 //! Sunbird is open, the sidebar's selected-page map answers no page during the
-//! sidebar's render instead, so the last page's row deselects.
+//! sidebar's render, so page 24's row deselects.
 //!
 //! A build where the sidebar's rows or the handler don't decode falls back to
 //! taking page 24 over, relabeled `Sunbird` in place.
@@ -94,6 +98,14 @@ const SIDEBAR_ARGS: usize = 5;
 
 /// `fn(&mut HostState, &mut Context)`. Its result, if any, passes through.
 type PageChangedFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> usize;
+
+/// Discord's page setter, see [`locate::PageSelect::setter`].
+type SetterFn = unsafe extern "C" fn(state: *mut c_void, page: u8, cx: *mut c_void);
+
+/// A sidebar row's select, see [`locate::PageSelect::select`]. It reads three
+/// arguments; the detour forwards a spare register too, and the page's whole
+/// register.
+type SelectFn = unsafe extern "C" fn(*mut c_void, usize, *mut c_void, usize) -> usize;
 
 /// The sidebar's selected-page map, `fn(page) -> page`.
 type SelectedFn = unsafe extern "C" fn(u8) -> u8;
@@ -213,6 +225,8 @@ thread_local! {
    // Category constructors run just before their entries are pushed.
    static AFTER_EXPERIENCE: Cell<bool> = const { Cell::new(false) };
    static NEXT_CATEGORY: Cell<*mut u8> = const { Cell::new(ptr::null_mut()) };
+   // Set while Sunbird runs the page setter, whose page change keeps it open.
+   static SELECTING: Cell<bool> = const { Cell::new(false) };
 }
 
 struct Group {
@@ -253,6 +267,10 @@ static UNSELECT: AtomicBool = AtomicBool::new(false);
 static SELECTED_CALL: OnceLock<SelectedCall> = OnceLock::new();
 static ROWS: OnceLock<Rows> = OnceLock::new();
 static ORIG_PAGE_CHANGED: OnceLock<PageChangedFn> = OnceLock::new();
+static SETTER: OnceLock<SetterFn> = OnceLock::new();
+static ORIG_SELECT: OnceLock<SelectFn> = OnceLock::new();
+/// A Sunbird row was clicked and page 24 is still to be selected.
+static PENDING: AtomicBool = AtomicBool::new(false);
 static PAGE_OFFSET: AtomicUsize = AtomicUsize::new(0);
 /// [`locate::SettingsTitle::state_arg`].
 static HEADER_STATE_ARG: AtomicUsize = AtomicUsize::new(0);
@@ -455,13 +473,18 @@ fn install_entry(
       log::warn!("desktop settings: Log Out's click captures {size:#x} bytes");
       return false;
    }
-   let (Some(_), Some(_), Some(row)) = (
+   let (Some(_), Some(_), Some(row), Some(pages)) = (
       found(ix.hookable(rows.push)),
       found(ix.hookable(changed)),
       found(crate::sret_wrap(rows.row).map_err(str::to_owned)),
+      found(crate::located::get("locate::settings_page_select", || {
+         locate::settings_page_select(ix, page_offset, changed)
+      })),
    ) else {
       return false;
    };
+   // SAFETY: the setter the locator decoded, `fn(state, page, cx)`.
+   let _ = SETTER.set(unsafe { std::mem::transmute::<usize, SetterFn>(pages.setter) });
    let group = sidebar_group(image, ix, &rows, size, align);
    let _ = ROWS.set(Rows {
       // SAFETY: the constructor the locator decoded, called with its out
@@ -486,6 +509,7 @@ fn install_entry(
       return false;
    };
    let _ = ORIG_PAGE_CHANGED.set(orig);
+   hook_select(image, ix, pages.select);
    // SAFETY: as above; the detour has the push's `fn(list, entry)` ABI.
    let Some(orig) = (unsafe {
       crate::hook::<PushFn>(
@@ -508,6 +532,27 @@ fn install_entry(
       log::warn!("desktop settings: the active page's title stays beside Sunbird");
    }
    true
+}
+
+/// Has the select every sidebar row's click runs close Sunbird, so page 24's
+/// own row, which changes no page under Sunbird, closes it too.
+fn hook_select(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, select: usize) {
+   if found(ix.hookable(select)).is_none() {
+      log::warn!("desktop settings: page 24's own row stays under Sunbird");
+      return;
+   }
+   // SAFETY: runs from `prepare` before Discord's threads; the detour forwards
+   // the select's three argument registers and a spare one.
+   if let Some(orig) = unsafe {
+      crate::hook::<SelectFn>(
+         image,
+         select,
+         select_detour as *const () as usize,
+         "desktop settings: row select hook failed",
+      )
+   } {
+      let _ = ORIG_SELECT.set(orig);
+   }
 }
 
 /// Has the pane's title name Sunbird while it is open: x86 sends the header's
@@ -778,6 +823,9 @@ unsafe extern "C" fn sidebar_detour(
    };
    AFTER_EXPERIENCE.set(false);
    NEXT_CATEGORY.set(ptr::null_mut());
+   if PENDING.swap(false, Ordering::AcqRel) {
+      select_phoenix(host_state, cx);
+   }
    let open = OPEN.load(Ordering::Acquire);
    if let Some(call) = SELECTED_CALL.get() {
       call.show(open);
@@ -803,8 +851,51 @@ unsafe extern "C" fn selected_detour(page: u8) -> u8 {
    unsafe { orig(page) }
 }
 
+/// Selects page 24 with the `HostState` and `Context` Discord renders the
+/// sidebar with, unless it is selected already.
+fn select_phoenix(state: *mut c_void, cx: *mut c_void) {
+   let Some(setter) = SETTER.get().copied() else {
+      return;
+   };
+   if state.is_null() || cx.is_null() {
+      return;
+   }
+   // SAFETY: `state` is the live `HostState` the sidebar renders, holding the
+   // page byte at the offset `host::section` reads.
+   let page = unsafe { *state.cast::<u8>().add(PAGE_OFFSET.load(Ordering::Acquire)) };
+   if page == PHOENIX_PAGE {
+      return;
+   }
+   SELECTING.set(true);
+   // SAFETY: the sidebar render runs inside `HostState`'s update, which hands
+   // it `&mut HostState` and that entity's `Context`, what the setter takes;
+   // the render reads the page only after this returns.
+   unsafe { setter(state, PHOENIX_PAGE, cx) };
+   SELECTING.set(false);
+}
+
+/// Every sidebar row's select: closes Sunbird, then selects as Discord would.
+unsafe extern "C" fn select_detour(
+   state: *mut c_void,
+   page: usize,
+   cx: *mut c_void,
+   spare: usize,
+) -> usize {
+   PENDING.store(false, Ordering::Release);
+   if OPEN.swap(false, Ordering::AcqRel) {
+      refresh();
+   }
+   let Some(orig) = ORIG_SELECT.get().copied() else {
+      return 0;
+   };
+   // SAFETY: forwards the argument registers verbatim to the original select.
+   unsafe { orig(state, page, cx, spare) }
+}
+
 unsafe extern "C" fn page_changed_detour(state: *mut c_void, cx: *mut c_void) -> usize {
-   OPEN.store(false, Ordering::Release);
+   if !SELECTING.get() {
+      OPEN.store(false, Ordering::Release);
+   }
    let Some(orig) = ORIG_PAGE_CHANGED.get().copied() else {
       return 0;
    };
@@ -927,8 +1018,7 @@ unsafe extern "C" fn page_clicked<const PAGE: usize>(
    _app: *mut c_void,
 ) {
    gpui::select_tab(Tab::ALL[PAGE]);
-   OPEN.store(true, Ordering::Release);
-   refresh();
+   open();
 }
 
 /// The Sunbird row's click, in the shape of [`gpui`]'s button callbacks.
@@ -938,6 +1028,12 @@ unsafe extern "C" fn entry_clicked(
    _window: *mut c_void,
    _app: *mut c_void,
 ) {
+   open();
+}
+
+/// Shows Sunbird and has the sidebar's redraw select page 24 under it.
+fn open() {
+   PENDING.store(true, Ordering::Release);
    OPEN.store(true, Ordering::Release);
    refresh();
 }

@@ -1023,6 +1023,21 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "settings page select",
+      families: DESKTOP,
+      run:      |ix| {
+         let section = settings::settings_section(ix)?;
+         let changed = settings::settings_page_changed(ix, section.page_offset)?;
+         let pages = settings::settings_page_select(ix, section.page_offset, changed)?;
+         Ok(format!(
+            "setter {:#x}, select {}",
+            pages.setter,
+            hookable(ix, pages.select)?
+         ))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "settings layer",
       families: DESKTOP,
       run:      |ix| settings::settings_layer(ix).map(|func| format!("{func:#x}")),
