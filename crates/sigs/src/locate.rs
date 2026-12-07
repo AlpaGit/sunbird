@@ -1688,9 +1688,10 @@ fn enforced_shape(ix: &Index<'_>, steps: &[Step], this: Reg) -> bool {
 #[cfg(desktop_locators)]
 fn x86_access_enforced<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    const ENFORCED: usize = 9;
-   // Linux and Windows open with `push rax`, macOS with `push rbp; mov rbp,
-   // rsp`. The `mov eax, state` after that keeps the scan of every function
-   // to three decodes.
+   // Linux and Windows open with `push rax` (Windows 2.0.100825 with `sub rsp,
+   // 0x28`), macOS with `push rbp; mov rbp, rsp`. The `mov eax, state` or
+   // `mov this, [this]` after that keeps the scan of every function to three
+   // decodes.
    fn body<'st>(ix: &Index<'_>, head: &'st [Step]) -> &'st [Step] {
       match x86_frame(ix, head) {
          0 => head.get(1..).unwrap_or_default(),
@@ -1699,13 +1700,29 @@ fn x86_access_enforced<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    }
    let this = ix.isa.arg(0).ok_or("no first argument register")?;
    ix.heads(3, |head| {
-      matches!(body(ix, head), [
-         Step {
-            op: Op::Imm { reg: 0, .. },
-            ..
-         },
-         ..
-      ])
+      match body(ix, head) {
+         [
+            Step {
+               op: Op::Imm { reg: 0, .. },
+               ..
+            },
+            ..,
+         ] => true,
+         [
+            Step {
+               op:
+                  Op::Load {
+                     reg,
+                     base,
+                     offset: 0,
+                     size: 8,
+                  },
+               ..
+            },
+            ..,
+         ] => *reg == this && *base == this,
+         _ => false,
+      }
    })
    .filter(|func| x86_enforced_shape(ix, body(ix, &func.head(ENFORCED + 2)), this))
    .one("client_access::enforced")
@@ -1730,9 +1747,10 @@ pub(crate) fn x86_frame(ix: &Index<'_>, head: &[Step]) -> usize {
    }
 }
 
-/// Whether `body` is x86 `enforced` past its opening push: `mov eax, state;
-/// add rax, [this]; mov this, rax; call read; mov al, [rax + flag]; xor al, 1;
-/// pop; ret`.
+/// Whether `body` is x86 `enforced` past its opening push or `sub rsp`:
+/// `mov eax, state; add rax, [this]; mov this, rax`, or on 2.0.100825 with a
+/// small offset `mov this, [this]; add this, state`, then `call read; mov al,
+/// [rax + flag]; xor al, 1; pop; ret`.
 #[cfg(desktop_locators)]
 fn x86_enforced_shape(ix: &Index<'_>, body: &[Step], this: Reg) -> bool {
    use iced_x86::{
@@ -1743,30 +1761,55 @@ fn x86_enforced_shape(ix: &Index<'_>, body: &[Step], this: Reg) -> bool {
       OpKind,
       Register,
    };
-   let [state, add, arg, call, flag, xor, _, ret] = body else {
-      return false;
-   };
    let decode = |step: &Step| -> Option<Instruction> {
       let code = ix.image.read(step.at, usize::from(step.len))?;
       Some(Decoder::new(64, code, DecoderOptions::NONE).decode())
    };
+   let tail = match body {
+      [state, add, arg, tail @ ..]
+         if matches!(
+            (state.op, arg.op),
+            (Op::Imm { reg: 0, .. }, Op::Move { dst, src: 0 }) if dst == this
+         ) && decode(add).is_some_and(|insn| {
+            insn.mnemonic() == Mnemonic::Add
+               && insn.op0_register() == Register::RAX
+               && insn.op1_kind() == OpKind::Memory
+               && insn.memory_base().number() == usize::from(this)
+               && insn.memory_index() == Register::None
+               && insn.memory_displacement64() == 0
+         }) =>
+      {
+         tail
+      },
+      [load, add, tail @ ..]
+         if matches!(
+            (load.op, add.op),
+            (
+               Op::Load { reg, base, offset: 0, size: 8 },
+               Op::Offset { reg: to, base: from, offset: 1.. },
+            ) if reg == this && base == this && to == this && from == this
+         ) =>
+      {
+         tail
+      },
+      _ => return false,
+   };
+   let [call, flag, xor, _, ret] = tail else {
+      return false;
+   };
    matches!(
-      (state.op, arg.op, call.op, flag.op, ret.op),
+      (call.op, flag.op, ret.op),
       (
-         Op::Imm { reg: 0, .. },
-         Op::Move { dst, src: 0 },
          Op::Call(_),
-         Op::Load { reg: 0, base: 0, size: 1, .. },
-         Op::Ret,
-      ) if dst == this
-   ) && decode(add).is_some_and(|insn| {
-      insn.mnemonic() == Mnemonic::Add
-         && insn.op0_register() == Register::RAX
-         && insn.op1_kind() == OpKind::Memory
-         && insn.memory_base().number() == usize::from(this)
-         && insn.memory_index() == Register::None
-         && insn.memory_displacement64() == 0
-   }) && decode(xor).is_some_and(|insn| {
+         Op::Load {
+            reg: 0,
+            base: 0,
+            size: 1,
+            ..
+         },
+         Op::Ret
+      )
+   ) && decode(xor).is_some_and(|insn| {
       insn.mnemonic() == Mnemonic::Xor
          && insn.op0_register() == Register::AL
          && insn.op1_kind() == OpKind::Immediate8

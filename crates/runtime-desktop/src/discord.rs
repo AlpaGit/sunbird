@@ -230,10 +230,13 @@ const _: () = assert!(
 
 /// `send`'s request, at the offsets its build keeps the fields at.
 struct HostRequest<'a> {
-   headers: &'a RawHeaderMap,
-   body:    &'a mut RawBody,
-   url:     &'a mut RawVec,
-   method:  &'a RawMethod,
+   headers:   &'a RawHeaderMap,
+   body:      &'a mut RawBody,
+   url:       &'a mut RawVec,
+   method:    &'a RawMethod,
+   /// The body tags of no body and of `Bytes`, which builds number apart.
+   empty_tag: u64,
+   bytes_tag: u64,
 }
 
 impl HostRequest<'_> {
@@ -245,10 +248,12 @@ impl HostRequest<'_> {
       // SAFETY: forwarded from the caller.
       unsafe {
          Self {
-            headers: &*req.cast(),
-            body:    &mut *req.byte_add(layout.body).cast(),
-            url:     &mut *req.byte_add(layout.url).cast(),
-            method:  &*req.byte_add(layout.method).cast(),
+            headers:   &*req.cast(),
+            body:      &mut *req.byte_add(layout.body).cast(),
+            url:       &mut *req.byte_add(layout.url).cast(),
+            method:    &*req.byte_add(layout.method).cast(),
+            empty_tag: layout.empty_tag,
+            bytes_tag: layout.bytes_tag(),
          }
       }
    }
@@ -672,8 +677,8 @@ unsafe fn fields<'a>(req: *mut c_void, layout: http::RequestLayout) -> Fields<'a
       url:     unsafe { read_str(req.url) }.unwrap_or_default().to_owned(),
       method:  unsafe { read_method(req.method) }.into_owned(),
       headers: unsafe { read_headers(req.headers) },
-      body:    if req.body.tag == 1 {
-         // SAFETY: `tag == 1` is `Body::Bytes(RawBytes)`.
+      body:    if req.body.tag == req.bytes_tag {
+         // SAFETY: the bytes tag is `Body::Bytes(RawBytes)`.
          unsafe { read_bytes(&req.body.bytes) }
       } else {
          &[]
@@ -745,7 +750,7 @@ unsafe fn finish(
                return;
             },
             RequestAction::Replace(new_body) => {
-               if req_ref.body.tag == 1 && !req_ref.body.bytes.vtable.is_null() {
+               if req_ref.body.tag == req_ref.bytes_tag && !req_ref.body.bytes.vtable.is_null() {
                   let old_vtable = req_ref.body.bytes.vtable;
                   let old_ptr = req_ref.body.bytes.ptr;
                   let old_len = req_ref.body.bytes.len;
@@ -753,8 +758,8 @@ unsafe fn finish(
                   // SAFETY: drops the old `Bytes` via its own vtable.
                   unsafe { ((*old_vtable).drop)(old_data, old_ptr, old_len) };
                   req_ref.body.bytes = make_owned_bytes(new_body);
-               } else if req_ref.body.tag == 0 {
-                  req_ref.body.tag = 1;
+               } else if req_ref.body.tag == req_ref.empty_tag {
+                  req_ref.body.tag = req_ref.bytes_tag;
                   req_ref.body.bytes = make_owned_bytes(new_body);
                }
             },
@@ -1400,11 +1405,11 @@ fn redirect_to_missing(req: &mut HostRequest<'_>) -> bool {
    // read.
    unsafe { ptr::copy_nonoverlapping(failed.as_ptr(), req.url.ptr, failed.len()) };
    req.url.len = failed.len();
-   if req.body.tag == 1 && !req.body.bytes.vtable.is_null() {
+   if req.body.tag == req.bytes_tag && !req.body.bytes.vtable.is_null() {
       let body = &req.body.bytes;
       // SAFETY: drops the body's `Bytes` via its own vtable, once.
       unsafe { ((*body.vtable).drop)(body.data.load(Ordering::Relaxed), body.ptr, body.len) };
-      req.body.tag = 0;
+      req.body.tag = req.empty_tag;
    }
    true
 }

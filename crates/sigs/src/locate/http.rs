@@ -67,14 +67,26 @@ pub const STREAMED_BODY: usize = 0x178;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RequestLayout {
    /// The body enum's tag, followed by its `Bytes`.
-   pub body:   usize,
+   pub body:      usize,
+   /// The tag of an empty body, with a `Bytes` body's one past it. 0 until
+   /// 2.0.100825, whose body keeps a variant's own field in the tag's place
+   /// and numbers the others from 2.
+   pub empty_tag: u64,
    /// The URL `String`.
-   pub url:    usize,
+   pub url:       usize,
    /// The `http::Method`.
-   pub method: usize,
+   pub method:    usize,
    /// The request's size: the end of the furthest field `send` reads,
    /// rounded up to its 8-byte alignment.
-   pub size:   usize,
+   pub size:      usize,
+}
+
+impl RequestLayout {
+   /// The tag of a body holding `Bytes`.
+   #[must_use]
+   pub const fn bytes_tag(self) -> u64 {
+      self.empty_tag + 1
+   }
 }
 
 /// How `poll` hands back a response.
@@ -240,6 +252,9 @@ enum Held {
    Field(usize),
    /// The value of the request field at this offset.
    Value(usize),
+   /// The value of the request field at this offset, less this: a niche
+   /// enum's tag turned into its variant's index.
+   Less(usize, u64),
    /// The stack pointer at entry plus this.
    Frame(isize),
    Imm(u64),
@@ -248,6 +263,10 @@ enum Held {
 impl Held {
    /// Larger displacements are globals or stack slots, not request fields.
    const FIELD_LIMIT: isize = 0x1000;
+   /// The frame `sp` stands for once it moves by an amount the walk can't
+   /// see, like Win64's `sub rsp, rax` after `__chkstk`. No slot relative to
+   /// the entry's `sp` reaches it, and slots past it stay apart.
+   const MOVED_FRAME: Self = Self::Frame(isize::MIN / 2);
 
    fn offset(self, by: isize) -> Option<Self> {
       match self {
@@ -255,6 +274,11 @@ impl Held {
             Some(Self::Field(at + by.cast_unsigned()))
          },
          Self::Frame(at) => Some(Self::Frame(at + by)),
+         Self::Value(at) if (-Self::FIELD_LIMIT..0).contains(&by) => {
+            u64::try_from(by.unsigned_abs())
+               .ok()
+               .map(|by| Self::Less(at, by))
+         },
          _ => None,
       }
    }
@@ -333,6 +357,7 @@ impl RequestWalk {
 
    fn step(&mut self, isa: Isa, step: &Step) {
       let before = self.regs;
+      let sp = isa.sp();
       for (at, held) in self.regs.iter_mut().enumerate() {
          if step.writes & 1 << at != 0 {
             *held = None;
@@ -366,7 +391,7 @@ impl RequestWalk {
                Some(Held::Frame(slot)) => self.frame.get(&slot).copied(),
                held => held.and_then(Held::loaded),
             };
-            self.set(reg, held);
+            self.load(isa, reg, held);
          },
          Op::LoadPair {
             regs: [first, second],
@@ -374,8 +399,9 @@ impl RequestWalk {
             offset,
             size,
          } => {
-            self.set(first, at(base, offset).and_then(Held::loaded));
-            self.set(
+            self.load(isa, first, at(base, offset).and_then(Held::loaded));
+            self.load(
+               isa,
                second,
                at(base, offset + isize::from(size)).and_then(Held::loaded),
             );
@@ -413,14 +439,89 @@ impl RequestWalk {
       {
          let next = at(rn, imm);
          self.set(rn, next);
-         self.set(rt, next.and_then(Held::loaded));
+         self.load(isa, rt, next.and_then(Held::loaded));
       } else if let Some((reg, by)) = step.writeback {
          self.set(reg, at(reg, by));
+      }
+      if before[usize::from(sp)].is_some() && self.reg(sp).is_none() {
+         self.set(sp, Some(Held::MOVED_FRAME));
+      }
+   }
+
+   /// Sets `reg` to a loaded value, unless it is arm64's zero register, which
+   /// a stack probe's `ldr xzr, [sp]` loads into and which shares `sp`'s
+   /// number.
+   fn load(&mut self, isa: Isa, reg: Reg, held: Option<Held>) {
+      if isa.zero() != Some(reg) {
+         self.set(reg, held);
       }
    }
 
    fn set(&mut self, reg: Reg, held: Option<Held>) {
       self.regs[usize::from(reg)] = held;
+   }
+
+   /// What a niche enum's tag turns into on its way to a jump table, which
+   /// the plain steps leave unknown: x86 `sub r, imm` of a loaded tag, and a
+   /// conditional move or `csel` picking between the result and the dataful
+   /// variant's constant index.
+   fn niche(&self, image: &Image<'_>, step: &Step) -> Option<(Reg, Held)> {
+      let picks = |dst: Reg, first: Reg, second: Reg| {
+         match (self.reg(first)?, self.reg(second)?) {
+            (less @ Held::Less(..), Held::Imm(_)) | (Held::Imm(_), less @ Held::Less(..)) => {
+               Some((dst, less))
+            },
+            _ => None,
+         }
+      };
+      match step.native {
+         Native::X86(mnemonic) => {
+            use iced_x86::{
+               Mnemonic,
+               OpKind,
+            };
+            let select = matches!(
+               mnemonic,
+               Mnemonic::Cmova
+                  | Mnemonic::Cmovae
+                  | Mnemonic::Cmovb
+                  | Mnemonic::Cmovbe
+                  | Mnemonic::Cmove
+                  | Mnemonic::Cmovne
+                  | Mnemonic::Cmovg
+                  | Mnemonic::Cmovge
+                  | Mnemonic::Cmovl
+                  | Mnemonic::Cmovle
+            );
+            if mnemonic != Mnemonic::Sub && !select {
+               return None;
+            }
+            let insn = x86_insn(image, step)?;
+            if insn.op0_kind() != OpKind::Register || !insn.op0_register().is_gpr64() {
+               return None;
+            }
+            let dst = Reg::try_from(insn.op0_register().number()).ok()?;
+            match insn.op1_kind() {
+               OpKind::Register if select => {
+                  let src = Reg::try_from(insn.op1_register().full_register().number()).ok()?;
+                  picks(dst, dst, src)
+               },
+               OpKind::Immediate8to64 | OpKind::Immediate32to64 if !select => {
+                  let Some(Held::Value(at)) = self.reg(dst) else {
+                     return None;
+                  };
+                  let by = u64::try_from(insn.immediate(1).cast_signed()).ok()?;
+                  Some((dst, Held::Less(at, by)))
+               },
+               _ => None,
+            }
+         },
+         Native::Arm64(Insn::Other(word)) if word & 0x7FE0_0C00 == 0x1A80_0000 => {
+            let reg = |at: u32| Reg::try_from((word >> at) & 31).ok();
+            picks(reg(0)?, reg(5)?, reg(16)?)
+         },
+         _ => None,
+      }
    }
 }
 
@@ -527,6 +628,19 @@ fn x86_insn(image: &Image<'_>, step: &Step) -> Option<iced_x86::Instruction> {
    (!insn.is_invalid()).then_some(insn)
 }
 
+/// Whether `next` is Win64's `sub rsp, rax` after a `__chkstk` call, which
+/// keeps every register: 2.0.100825's `send` probes its frame and spills the
+/// request after.
+fn stack_probe(image: &Image<'_>, next: Option<&Step>) -> bool {
+   next.is_some_and(|next| {
+      matches!(next.native, Native::X86(iced_x86::Mnemonic::Sub))
+         && x86_insn(image, next).is_some_and(|insn| {
+            insn.op0_register() == iced_x86::Register::RSP
+               && insn.op1_register() == iced_x86::Register::RAX
+         })
+   })
+}
+
 /// The register holding the index of a jump-table load in `step`: x86
 /// `movsxd r, [table + index * 4]` or an arm64 register-offset load.
 fn table_index(image: &Image<'_>, step: &Step) -> Option<[Reg; 2]> {
@@ -551,7 +665,8 @@ fn table_index(image: &Image<'_>, step: &Step) -> Option<[Reg; 2]> {
 
 /// Where `send` keeps its request's fields. It moves the headers out whole
 /// right after the call that starts the `reqwest` request from the method and
-/// URL, and dispatches on the body's tag through a jump table.
+/// URL, and dispatches on the body's tag through a jump table, indexed by the
+/// tag itself or, on 2.0.100825, by the tag less the empty body's.
 fn request_layout(ix: &Index<'_>, steps: &[Step]) -> Found<RequestLayout> {
    const RCX: Reg = 1;
    const RSI: Reg = 6;
@@ -572,7 +687,7 @@ fn request_layout(ix: &Index<'_>, steps: &[Step]) -> Found<RequestLayout> {
    let mut last_call = None;
    let mut method_url = None;
    let mut dispatches = Vec::new();
-   for step in steps {
+   for (at, step) in steps.iter().enumerate() {
       let copies_headers = |from: Reg, bytes: Reg| {
          walk.reg(from) == Some(Held::Field(0))
             && walk.reg(bytes) == Some(Held::Imm(HEADER_MAP_SIZE as u64))
@@ -586,13 +701,16 @@ fn request_layout(ix: &Index<'_>, steps: &[Step]) -> Found<RequestLayout> {
       }
       if flow::calls(step) {
          last_call = Some((walk.stands_for(method_arg), walk.stands_for(url_arg)));
-         walk.call(isa);
+         if !stack_probe(ix.image, steps.get(at + 1)) {
+            walk.call(isa);
+         }
          continue;
       }
       if let Some(index) = table_index(ix.image, step) {
          dispatches.extend(index.into_iter().find_map(|reg| {
             match walk.reg(reg)? {
-               Held::Value(at) => Some(at),
+               Held::Value(at) => Some((at, 0)),
+               Held::Less(at, by) => Some((at, by)),
                _ => None,
             }
          }));
@@ -600,7 +718,11 @@ fn request_layout(ix: &Index<'_>, steps: &[Step]) -> Found<RequestLayout> {
       if let Some(moved) = vector_move(ix.image, step) {
          walk.vector(moved);
       }
+      let niche = walk.niche(ix.image, step);
       walk.step(isa, step);
+      if let Some((reg, held)) = niche {
+         walk.set(reg, Some(held));
+      }
    }
 
    let Some(Some((Some(method), Some(url)))) = method_url else {
@@ -610,7 +732,7 @@ fn request_layout(ix: &Index<'_>, steps: &[Step]) -> Found<RequestLayout> {
    };
    dispatches.sort_unstable();
    dispatches.dedup();
-   let [body] = dispatches[..] else {
+   let [(body, empty_tag)] = dispatches[..] else {
       return Err(format!("{dispatches:#x?} could each be the body's tag"));
    };
    // The runtime takes a reference to each field, so they must not overlap.
@@ -638,6 +760,7 @@ fn request_layout(ix: &Index<'_>, steps: &[Step]) -> Found<RequestLayout> {
    }
    Ok(RequestLayout {
       body,
+      empty_tag,
       url,
       method,
       size,
