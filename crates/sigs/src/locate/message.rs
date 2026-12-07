@@ -172,11 +172,12 @@ fn formatted(ix: &Index<'_>, steps: &[Step], templates: &[usize]) -> Option<usiz
 }
 
 /// `(rc, value)` from a head that loads `row.rc` and takes `value` past the
-/// pointer within six instructions (arm64 ELF builds put an outlined stub's
-/// register moves in between).
+/// pointer within twelve instructions (arm64 ELF builds put an outlined
+/// stub's register moves in between, and Windows arm64 2.0.100825 nine steps
+/// spilling its arguments and setting drop flags).
 fn rc_deref(ix: &Index<'_>, steps: &[Step]) -> Option<(usize, usize)> {
    const HEAD: usize = 64;
-   const NEXT: usize = 6;
+   const NEXT: usize = 12;
    let frame = frame(ix, steps);
    let head = &steps[..steps.len().min(HEAD)];
    head.iter().enumerate().find_map(|(at, step)| {
