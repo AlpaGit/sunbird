@@ -67,6 +67,7 @@ use phoenix_sigs::{
       fields::{
          FieldLayout,
          Placeholders,
+         ValueArg,
       },
       modal::{
          Dismiss,
@@ -491,6 +492,46 @@ struct RawArcStr {
 }
 
 type ArcDropSlowFn = unsafe extern "C" fn(*mut RawArcStr);
+/// `FieldState::set_value(&mut self, value: &String, window, cx)`.
+type SetValueFn = unsafe extern "C" fn(*mut c_void, *const RawString, *mut c_void, *mut RawContext);
+/// `FieldState::set_value(&mut self, data, len, window, cx)`, where the build
+/// passes the `&String`'s data and length instead.
+type SetValuePromotedFn =
+   unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut c_void, *mut RawContext);
+
+/// `FieldState::set_value` in the shape this build takes its value.
+#[derive(Clone, Copy)]
+enum SetValue {
+   Borrowed(SetValueFn),
+   Promoted(SetValuePromotedFn),
+}
+/// `App::update_entity` behind `dyn FnMut(&mut dyn Any, &mut App)`: the
+/// entity, its type name for lease panics, and the closure.
+type UpdateEntityDynFn = unsafe extern "C" fn(
+   *mut c_void,
+   *const RawEntity,
+   *const u8,
+   usize,
+   *mut c_void,
+   *const RcFnVtbl,
+);
+type EntityDowngradeFn = unsafe extern "C" fn(*mut RawEntity, *const RawEntity) -> *mut RawEntity;
+type WeakDropFn = unsafe extern "C" fn(*mut c_void);
+
+/// A `String`, which `set_value` borrows: capacity, data, length.
+#[repr(C)]
+struct RawString {
+   cap: usize,
+   ptr: *const u8,
+   len: usize,
+}
+
+/// `Context<FieldState>`: the app and the field's `WeakEntity`.
+#[repr(C, align(8))]
+struct RawContext {
+   app:  *mut c_void,
+   weak: RawEntity,
+}
 type TextInputNewFn =
    unsafe extern "C" fn(*mut RawTextInput, *const RawEntity) -> *mut RawTextInput;
 type TextInputIntoAnyFn =
@@ -557,6 +598,10 @@ struct TextFieldSymbols {
    entity_map_get:      EntityMapGetFn,
    text_get:            TextGetFn,
    arc_drop_slow:       ArcDropSlowFn,
+   set_value:           SetValue,
+   update_entity_dyn:   UpdateEntityDynFn,
+   entity_downgrade:    EntityDowngradeFn,
+   weak_drop:           WeakDropFn,
    text_input_new:      TextInputNewFn,
    text_input_into_any: TextInputIntoAnyFn,
    text_area_new:       TextAreaNewFn,
@@ -985,8 +1030,7 @@ struct PageFieldState {
    entity: RawEntity,
    seen:   String,
    refill: bool,
-   /// The value written into the field's pending slot, kept until the field
-   /// displays it so the first read can tell the write from a user edit.
+   /// The value last set, so the first read can tell it from a user edit.
    written: Option<String>,
 }
 
@@ -1067,10 +1111,10 @@ pub fn prime_page(spec: &PageModalSpec, app: *mut c_void, window: *mut c_void) {
    if app.is_null() || window.is_null() {
       return;
    }
-   let Some(tf) = FIELD_SYM.get() else {
+   if FIELD_SYM.get().is_none() {
       log::warn!("desktop modal: field symbols unavailable; plugin page fields stay empty");
       return;
-   };
+   }
    for section in &spec.sections {
       let ModalSection::Field {
          id,
@@ -1084,16 +1128,13 @@ pub fn prime_page(spec: &PageModalSpec, app: *mut c_void, window: *mut c_void) {
       let Some(entity) = ensure_page_field(app, window, id, *multiline, "") else {
          continue;
       };
-      // SAFETY: a GPUI callback on the main thread, outside any render, with
-      // live `app` and `window`.
-      let field = unsafe { field_ptr(app, &entity) };
-      // SAFETY: `field` is the live `FieldState` behind `entity`.
-      if unsafe { write_field_pending(tf, field, initial) } {
-         let mut fields = PAGE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
-         if let Some(field) = fields.get_mut(id) {
-            field.refill = false;
-            field.written = Some(initial.to_owned());
-         }
+      // SAFETY: a GPUI callback on the main thread, outside any render and
+      // our locks, with live `app` and `window`.
+      unsafe { set_field_text(app, window, &entity, initial) };
+      let mut fields = PAGE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
+      if let Some(field) = fields.get_mut(id) {
+         field.refill = false;
+         field.written = Some(initial.to_owned());
       }
    }
 }
@@ -2153,6 +2194,7 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
             let cx_new_single = sret_wrap(tf.cx_new_single)?;
             let cx_new_multiline = sret_wrap(tf.cx_new_multiline)?;
             let text_get = sret_wrap(tf.text_get)?;
+            let entity_downgrade = sret_wrap(tf.entity_downgrade)?;
             let text_input_new = sret_wrap(tf.text_input_new)?;
             let text_input_into_any = sret_wrap(tf.text_input_into_any)?;
             let text_area_new = sret_wrap(tf.text_area_new)?;
@@ -2169,6 +2211,23 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
                   arc_drop_slow:       std::mem::transmute::<usize, ArcDropSlowFn>(
                      tf.arc_drop_slow,
                   ),
+                  set_value:           match tf.set_value_arg {
+                     ValueArg::Borrowed => {
+                        SetValue::Borrowed(std::mem::transmute::<usize, SetValueFn>(tf.set_value))
+                     },
+                     ValueArg::Promoted => {
+                        SetValue::Promoted(std::mem::transmute::<usize, SetValuePromotedFn>(
+                           tf.set_value,
+                        ))
+                     },
+                  },
+                  update_entity_dyn:   std::mem::transmute::<usize, UpdateEntityDynFn>(
+                     tf.update_entity_dyn,
+                  ),
+                  entity_downgrade:    std::mem::transmute::<usize, EntityDowngradeFn>(
+                     entity_downgrade,
+                  ),
+                  weak_drop:           std::mem::transmute::<usize, WeakDropFn>(tf.weak_drop),
                   text_input_new:      std::mem::transmute::<usize, TextInputNewFn>(text_input_new),
                   text_input_into_any: std::mem::transmute::<usize, TextInputIntoAnyFn>(
                      text_input_into_any,
@@ -2367,32 +2426,106 @@ unsafe fn field_has_pending(tf: &TextFieldSymbols, field: *mut c_void) -> bool {
    tag != 0xff
 }
 
-/// Writes `text` into the field's pending-value slot, which its `TextInput`
-/// applies. Returns false when the entity has no live field.
-unsafe fn write_field_pending(tf: &TextFieldSymbols, field: *mut c_void, text: &str) -> bool {
-   if field.is_null() || field as usize == 1 {
-      return false;
+/// What [`set_value_trampoline`] sets the leased field to.
+#[repr(C)]
+struct SetValueEnv {
+   entity: *const RawEntity,
+   value:  *const RawString,
+   window: *mut c_void,
+   tf:     *const TextFieldSymbols,
+}
+
+static SET_VALUE_VTBL: RcFnVtbl = RcFnVtbl::sized(
+   set_value_trampoline as *const c_void,
+   size_of::<SetValueEnv>(),
+   align_of::<SetValueEnv>(),
+);
+
+/// The update closure `update_entity_dyn` calls with the leased `FieldState`
+/// (as `&mut dyn Any`) and the app.
+unsafe extern "C" fn set_value_trampoline(
+   env: *mut SetValueEnv,
+   field: *mut c_void,
+   _any_vtbl: *const c_void,
+   app: *mut c_void,
+) {
+   if env.is_null() || field.is_null() || app.is_null() {
+      return;
    }
-   // SAFETY: `field` is a live `FieldState` and `pending_value` is in bounds.
-   #[expect(clippy::cast_ptr_alignment, reason = "a `FieldState` slot is word aligned")]
-   let slot = unsafe { field.cast::<u8>().add(tf.layout.pending_value) }.cast::<SharedString>();
-   // SAFETY: `slot` is a live `Option<SharedString>`; `0xff` marks `None`,
-   // and its tag byte at offset 0 is always initialized.
-   let previous_tag = unsafe { slot.cast::<u8>().read_unaligned() };
-   let previous = if previous_tag == 0xff {
-      None
-   } else {
-      // SAFETY: a non-`0xff` tag means `Some(SharedString)`, a fully
-      // initialized value, so reading the complete `SharedString` is sound.
-      Some(unsafe { slot.read_unaligned() })
+   let _ = std::panic::catch_unwind(|| {
+      // SAFETY: `update_entity_dyn` calls this synchronously on the GPUI main
+      // thread from `set_field_text`, whose frame holds `env` and everything
+      // it points to, with `field` leased and `app` live.
+      unsafe {
+         let env = &*env;
+         let tf = &*env.tf;
+         let mut ctx = MaybeUninit::<RawContext>::uninit();
+         let ctx_ptr = ctx.as_mut_ptr();
+         (*ctx_ptr).app = app;
+         (tf.entity_downgrade)(&raw mut (*ctx_ptr).weak, env.entity);
+         let mut ctx = ctx.assume_init();
+         match tf.set_value {
+            SetValue::Borrowed(set_value) => {
+               set_value(field, env.value, env.window, &raw mut ctx);
+            },
+            SetValue::Promoted(set_value) => {
+               let value = &*env.value;
+               set_value(field, value.ptr, value.len, env.window, &raw mut ctx);
+            },
+         }
+         // `weak_drop` takes the `Weak` inside the `WeakEntity`, as Discord
+         // drops a context's.
+         (tf.weak_drop)(
+            (&raw mut ctx.weak)
+               .cast::<u8>()
+               .add(tf.layout.weak_ptr)
+               .cast::<c_void>(),
+         );
+      }
+   });
+}
+
+/// Sets the field behind `entity` to `text` through `FieldState::set_value`.
+///
+/// A field applies its pending value only on the frame after it is created,
+/// so a kept field (the modals' and every page's) would otherwise show what
+/// was typed into it last.
+///
+/// # Safety
+/// GPUI main thread, with live `app` and `window`, no lease on the field, and
+/// none of this module's locks held: setting the value notifies the field.
+unsafe fn set_field_text(app: *mut c_void, window: *mut c_void, entity: &RawEntity, text: &str) {
+   const NAME: &str = "FieldState";
+   let Some(tf) = FIELD_SYM.get() else {
+      return;
    };
-   // SAFETY: writing the new value into the same slot.
-   unsafe { slot.write_unaligned(SharedString::from_str(text)) };
-   if let Some(previous) = previous {
-      // SAFETY: `previous` is the value just replaced.
-      unsafe { release_shared_string(tf, previous) };
+   if app.is_null() || window.is_null() {
+      return;
    }
-   true
+   let value = RawString {
+      cap: text.len(),
+      ptr: text.as_ptr(),
+      len: text.len(),
+   };
+   let mut env = SetValueEnv {
+      entity: ptr::from_ref(entity),
+      value: &raw const value,
+      window,
+      tf: ptr::from_ref(tf),
+   };
+   // SAFETY: `update_entity_dyn` leases the field, calls
+   // `set_value_trampoline` on this frame with `env`, which outlives the call,
+   // and ends the lease before it returns.
+   unsafe {
+      (tf.update_entity_dyn)(
+         app,
+         ptr::from_ref(entity),
+         NAME.as_ptr(),
+         NAME.len(),
+         (&raw mut env).cast::<c_void>(),
+         &raw const SET_VALUE_VTBL,
+      );
+   }
 }
 
 /// Drops a heap-backed `SharedString` read out of a field slot.
@@ -3650,15 +3783,12 @@ unsafe fn page_field(
    let state = unsafe { field_ptr(app, &entity) };
    'sync: {
       if refill {
-         // SAFETY: `state` is the live `FieldState` behind `entity`.
-         let written = unsafe { write_field_pending(tf, state, initial) };
+         // SAFETY: the render's live `app` and `window`, with `PAGE_FIELDS`
+         // released above.
+         unsafe { set_field_text(app, window, &entity, initial) };
          let mut fields = PAGE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
          if let Some(field) = fields.get_mut(id) {
-            if written {
-               field.written = Some(initial.to_owned());
-            } else {
-               field.refill = true;
-            }
+            field.written = Some(initial.to_owned());
          }
          drop(fields);
          break 'sync;
@@ -3896,10 +4026,9 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
                   unsafe { ensure_field_entity(app, window, FieldSlot::Code, CODE_PLACEHOLDER) }
             {
                if let Some(init) = &ed.pending_init {
-                  // SAFETY: `app` is live and `ent` is its field.
-                  let field = unsafe { field_ptr(app, &ent) };
-                  // SAFETY: `field` is the live `FieldState` behind `ent`.
-                  unsafe { write_field_pending(tf, field, init) };
+                  // SAFETY: the render's live `app` and `window`, and `ent` is
+                  // the editor's field, which nothing leases here.
+                  unsafe { set_field_text(app, window, &ent, init) };
                }
                // Unset, Mana shows a few lines; fix it at a page of code.
                // SAFETY: `ent` is the live editor field's entity.
@@ -3976,10 +4105,9 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
                   unsafe { ensure_field_entity(app, window, FieldSlot::Url, placeholder) }
             {
                if let Some(init) = &inst.pending_init {
-                  // SAFETY: `app` is live and `ent` is its field.
-                  let field = unsafe { field_ptr(app, &ent) };
-                  // SAFETY: `field` is the live `FieldState` behind `ent`.
-                  unsafe { write_field_pending(tf, field, init) };
+                  // SAFETY: the render's live `app` and `window`, and `ent` is
+                  // the one-line field, which nothing leases here.
+                  unsafe { set_field_text(app, window, &ent, init) };
                }
                // SAFETY: `ent` is the live URL field's entity.
                let mut ti_any = unsafe { field_element(tf, ent, None, placeholder) };
