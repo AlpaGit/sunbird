@@ -2249,7 +2249,7 @@ pub fn emoji_check(ix: &Index<'_>) -> Found<EmojiCheck> {
    let func = match checks.one("emoji check") {
       Ok(func) => func,
       #[cfg(desktop_locators)]
-      Err(err) => return inlined_emoji_check(ix).map_err(|_| err),
+      Err(err) => return inlined_emoji_check(ix).map_err(|inlined| format!("{err}, {inlined}")),
       #[cfg(not(desktop_locators))]
       Err(err) => return Err(err),
    };
@@ -2287,7 +2287,8 @@ fn inlined_emoji_check(ix: &Index<'_>) -> Found<EmojiCheck> {
       .into_iter()
       .filter_map(|callee| ix.func(callee).ok())
       .filter_map(|func| {
-         let steps = func.steps();
+         // macOS keeps the context from an outlined stub's `mov x19, x0`.
+         let steps = func.flat_steps();
          let test = steps.iter().position(|step| matches!(step.op, Op::Cmp { value: 14, .. }))?;
          let (offset, base, at) = (test.saturating_sub(NEAR)..test).rev().find_map(|at| {
                match steps[at].op {
@@ -2310,7 +2311,7 @@ fn inlined_emoji_check(ix: &Index<'_>) -> Found<EmojiCheck> {
    let [(func, offset, base, at)] = found[..] else {
       return Err(format!("inlined emoji check matched {} times", found.len()));
    };
-   let steps = func.steps();
+   let steps = func.flat_steps();
    let context = (0..MOST)
       .find(|&index| {
          ix.isa.arg(index).is_some_and(|arg| {
