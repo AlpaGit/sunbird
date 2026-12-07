@@ -64,6 +64,19 @@ pub struct Pin {
    pub previous: Option<Previous>,
 }
 
+impl Pin {
+   /// The package's size in MB, for showing.
+   #[must_use]
+   pub fn mb(&self) -> f64 {
+      #[expect(
+         clippy::cast_precision_loss,
+         reason = "a few hundred MB, shown rounded"
+      )]
+      let bytes = self.size as f64;
+      bytes / 1_048_576.0
+   }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct Previous {
    pub version: String,

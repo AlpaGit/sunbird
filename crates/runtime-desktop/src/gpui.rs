@@ -497,6 +497,9 @@ enum Action {
    ToggleStaff,
    ToggleDeveloperMode,
    SetStartupSetting(fn(&mut crate::config::LauncherConfig, bool)),
+   /// The Prerelease Channel switch, which `channel_gate` may hold back.
+   SetPrerelease,
+   ChannelStep(ChannelStep),
    ReloadAll,
    SetAllPlugins(bool),
    OpenDevTools,
@@ -526,6 +529,13 @@ enum Action {
    OpenPluginsFolder,
    /// A native `Select`'s options, picked by index.
    Choose(Vec<Self>),
+}
+
+/// What the channel switch's prompt buttons do.
+#[derive(Clone, Copy)]
+enum ChannelStep {
+   Download,
+   Cancel,
 }
 
 /// What the Discord row's button does.
@@ -596,6 +606,15 @@ unsafe fn switch_callback(
             // Discord's UI thread.
             std::thread::spawn(crate::config::save_or_report);
             // The channel switch shows a restart row once it differs.
+            crate::settings::refresh();
+         },
+         Action::SetPrerelease => {
+            crate::channel_gate::request(if on {
+               phoenix_runtime::update::Channel::Prerelease
+            } else {
+               phoenix_runtime::update::Channel::Stable
+            });
+            // Redrawn either way, so a held-back switch shows off again.
             crate::settings::refresh();
          },
          Action::TogglePlugin(name) => phoenix_runtime::set_enabled(&name, on),
@@ -684,6 +703,8 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
                log::warn!("sunbird: open invite: {err}");
             }
          },
+         Action::ChannelStep(ChannelStep::Download) => crate::channel_gate::download(),
+         Action::ChannelStep(ChannelStep::Cancel) => crate::channel_gate::cancel(),
          Action::CheckUpdates => update::check_now(),
          Action::ApplyUpdates => update::apply(),
          Action::RestartSunbird => crate::restart_after_update(),

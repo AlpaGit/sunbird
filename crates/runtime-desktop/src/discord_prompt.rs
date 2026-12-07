@@ -70,20 +70,28 @@ pub fn install() {
 }
 
 fn pressed(tag: &str, button: &str) {
-   if tag != TAG {
-      return;
+   match tag {
+      TAG => {},
+      crate::channel_gate::TAG => return crate::channel_gate::pressed(button),
+      _ => return,
    }
    match button {
       DOWNLOAD => {
-         FOLLOWING.store(true, Ordering::Relaxed);
-         POINTED.store(false, Ordering::Relaxed);
-         *LAST_STEP.lock().unwrap_or_else(PoisonError::into_inner) = None;
+         follow();
          discord_update::download();
       },
       CANCEL => discord_update::cancel(),
       RESTART => discord_update::restart(),
       _ => {},
    }
+}
+
+/// Shows the progress and outcome of the download about to start in
+/// notifications, for one started from a notification.
+pub fn follow() {
+   FOLLOWING.store(true, Ordering::Relaxed);
+   POINTED.store(false, Ordering::Relaxed);
+   *LAST_STEP.lock().unwrap_or_else(PoisonError::into_inner) = None;
 }
 
 /// Whether to offer `pinned` to someone last offered `last`: the first time,

@@ -15,6 +15,7 @@ use super::{
    BtnSize,
    BtnVariant,
    Builder,
+   ChannelStep,
    RawDiv,
    RELEASE,
 };
@@ -218,17 +219,23 @@ pub(super) fn updater_card(b: &Builder) -> RawDiv {
 
 /// The Stable/Prerelease switch. The launcher fetches the chosen channel's
 /// loader when it next starts Discord, and this run keeps the channel it
-/// started with until then, so a switch shows a restart.
+/// started with until then, so a switch shows a restart. A switch to
+/// prerelease waits for the Discord build prerelease needs
+/// (`channel_gate`), and the switch stays off meanwhile.
 fn channel_row(b: &Builder) -> RawDiv {
+   use crate::channel_gate::Gate;
+
    let chosen = crate::config::load().channel;
    let active = update::channel();
-   let desc = match (chosen, active) {
-      (Channel::Stable, Channel::Stable) => {
+   let gate = crate::channel_gate::gate();
+   let desc = match (&gate, chosen, active) {
+      (Gate::Checking, ..) => "Checking which Discord build Prerelease needs...".to_owned(),
+      (_, Channel::Stable, Channel::Stable) => {
          "Get Sunbird builds from the prerelease branch before they reach a release. They can \
           break: if one won't start, run Sunbird's installer or launcher with --channel stable."
             .to_owned()
       },
-      (Channel::Prerelease, Channel::Prerelease) => {
+      (_, Channel::Prerelease, Channel::Prerelease) => {
          format!(
             "On the prerelease channel (build {}). Turn this off to go back to Stable.",
             update::VERSION
@@ -247,19 +254,27 @@ fn channel_row(b: &Builder) -> RawDiv {
       "Prerelease Channel",
       Some(&desc),
       chosen == Channel::Prerelease,
-      Action::SetStartupSetting(|config, on| {
-         config.channel = if on {
-            Channel::Prerelease
-         } else {
-            Channel::Stable
-         };
-      }),
+      Action::SetPrerelease,
    );
-   if chosen == active {
-      return switch;
-   }
    let mut stack = b.v_stack(8.0);
    stack = b.push_div(stack, switch);
+   stack = channel_prompt(b, stack, &gate);
+   if chosen == active {
+      return stack;
+   }
+   // A Discord staged for the switch goes in through the launcher's own
+   // restart, which a stale launcher wouldn't do.
+   #[cfg(any(windows, target_os = "linux"))]
+   let restart = if matches!(
+      crate::discord_update::state(),
+      crate::discord_update::State::Ready(_)
+   ) {
+      Action::DiscordUpdate(DiscordStep::Restart)
+   } else {
+      Action::RestartSunbird
+   };
+   #[cfg(not(any(windows, target_os = "linux")))]
+   let restart = Action::RestartSunbird;
    b.push_div(
       stack,
       b.action_row(
@@ -272,9 +287,65 @@ fn channel_row(b: &Builder) -> RawDiv {
          "Restart Discord",
          BtnVariant::Primary,
          BtnSize::Medium,
-         Action::RestartSunbird,
+         restart,
       ),
    )
+}
+
+/// What a switch to prerelease waits on or found, under the switch.
+fn channel_prompt(b: &Builder, mut stack: RawDiv, gate: &crate::channel_gate::Gate) -> RawDiv {
+   use crate::channel_gate::Gate;
+
+   match gate {
+      Gate::Offer(pin) => {
+         let (title, body) = crate::channel_gate::offer_text(pin);
+         stack = b.push_div(stack, b.text_block(&title, &body));
+         let mut buttons = b.h_row(8.0, false);
+         buttons = b.push_button(
+            buttons,
+            "sunbird-channel-download",
+            "Download",
+            BtnVariant::Primary,
+            BtnSize::Medium,
+            Action::ChannelStep(ChannelStep::Download),
+         );
+         buttons = b.push_button(
+            buttons,
+            "sunbird-channel-cancel",
+            "Cancel",
+            BtnVariant::Secondary,
+            BtnSize::Medium,
+            Action::ChannelStep(ChannelStep::Cancel),
+         );
+         stack = b.push_div(stack, buttons);
+      },
+      #[cfg(any(windows, target_os = "linux"))]
+      Gate::Staging(pin) => {
+         let (line, fraction) =
+            crate::discord_update::describe(&crate::discord_update::state());
+         stack = b.push_div(
+            stack,
+            b.action_row(
+               "sunbird-channel-staging",
+               &format!("Downloading Discord {} for Prerelease", pin.version),
+               &line,
+               "Cancel",
+               BtnVariant::Secondary,
+               BtnSize::Medium,
+               Action::ChannelStep(ChannelStep::Cancel),
+            ),
+         );
+         stack = b.push_div(stack, b.progress_bar(fraction.unwrap_or(0.0)));
+      },
+      Gate::Refused(why) => {
+         stack = b.push_div(stack, b.text_block("Channel not switched", why));
+      },
+      Gate::Note(note) => {
+         stack = b.push_div(stack, b.text_block("Discord", note));
+      },
+      _ => {},
+   }
+   stack
 }
 
 /// Asks for explicit confirmation before enabling Sunbird Developer Mode.
