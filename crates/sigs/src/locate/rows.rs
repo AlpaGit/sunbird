@@ -939,7 +939,7 @@ fn loaders<'ix>(ix: &'ix Index<'_>, anchors: &[usize]) -> Vec<Func<'ix>> {
 
 /// Whether x86 functions `first` and `second` run the same instructions up
 /// to their first `ret`. ELF builds keep a copy of `Div::child` per crate.
-fn same_code(ix: &Index<'_>, first: usize, second: usize) -> bool {
+pub(crate) fn same_code(ix: &Index<'_>, first: usize, second: usize) -> bool {
    let body = |start: usize| {
       let func = ix.func(start).ok()?;
       let steps = func.head(0x100);

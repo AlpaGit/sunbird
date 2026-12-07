@@ -955,18 +955,7 @@ pub fn host_allocator(ix: &Index<'_>, alloc_or_oom: usize) -> Found<(usize, usiz
       })
    };
    let alloc = first_call(&ix.func(alloc_or_oom)?).ok_or("alloc_or_oom calls no allocator")?;
-   // `neg x, size` before an add, or on Windows `sub x, x, size` inside the
-   // exclusive loop.
-   let frees = |start: usize, end: usize| {
-      let negates = op::decode(image, ix.isa, start, end).iter().any(|step| {
-         let Native::Arm64(Insn::Other(word)) = step.native else {
-            return false;
-         };
-         let in_place = word & 0xFFE0_FC00 == 0xCB00_0000 && word & 0x1F == (word >> 5) & 0x1F;
-         word & 0xFFE0_FFE0 == 0xCB00_03E0 || image.format == Format::Pe && in_place
-      });
-      negates && counts_down(ix, start, end)
-   };
+   let frees = |start: usize, end: usize| frees(ix, start, end);
    let (_, end) = image
       .function_bounds(alloc)
       .ok_or("__rust_alloc has no bounds")?;
@@ -1022,6 +1011,21 @@ pub fn host_allocator(ix: &Index<'_>, alloc_or_oom: usize) -> Found<(usize, usiz
          ))
       },
    }
+}
+
+/// Whether the arm64 `[start, end)` frees as the host's `__rust_dealloc` does,
+/// negating the size (`neg x, size` before an add, or on Windows `sub x, x,
+/// size` inside the exclusive loop) for its live-bytes counter.
+pub(crate) fn frees(ix: &Index<'_>, start: usize, end: usize) -> bool {
+   let image = ix.image;
+   let negates = op::decode(image, ix.isa, start, end).iter().any(|step| {
+      let Native::Arm64(Insn::Other(word)) = step.native else {
+         return false;
+      };
+      let in_place = word & 0xFFE0_FC00 == 0xCB00_0000 && word & 0x1F == (word >> 5) & 0x1F;
+      word & 0xFFE0_FFE0 == 0xCB00_03E0 || image.format == Format::Pe && in_place
+   });
+   negates && counts_down(ix, start, end)
 }
 
 /// Whether `[start, end)` counts freed bytes down with an atomic: an x86
