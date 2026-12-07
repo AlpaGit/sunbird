@@ -32,9 +32,12 @@ pub struct PaneCommands {
 const REPLY: u64 = 0;
 const EDIT: u64 = 1;
 
-/// `chat/message_command.rs` runs a command on the pane. Its one caller is
-/// the runner, and the runner's busiest caller the shim every menu item's
-/// update callback calls with the command in `edx`:
+/// `chat/message_command.rs` runs a command on the pane.
+///
+/// 100825 files that function under `chat.rs` and only its callees under
+/// `message_command.rs`. Its one caller is the runner, and the runner's
+/// busiest caller the shim every menu item's update callback calls with the
+/// command in `edx`:
 ///
 /// ```text
 /// callback: ..; pcmpeqb xmm0, [pane TypeId]; ..; mov dl, command; call shim
@@ -42,12 +45,18 @@ const EDIT: u64 = 1;
 /// handler:  ..; lea rax, [vtable]; ..; call update_entity
 /// ```
 pub fn pane_commands(ix: &Index<'_>) -> Found<PaneCommands> {
-   let runner = ix
+   let mut runner = ix
       .source("message_command.rs")
       .iter()
+      .flat_map(|func| {
+         let callers = func.callers().iter().copied().collect::<Vec<_>>();
+         std::iter::once(*func).chain(callers)
+      })
       .filter_map(|func| func.callers().one("").ok())
       .filter(|runner| runner.callers().iter().count() >= 2)
       .collect::<Vec<_>>();
+   runner.sort_unstable_by_key(|func| func.start);
+   runner.dedup_by_key(|func| func.start);
    let [runner] = runner.as_slice() else {
       return Err(format!("message command runners: {runner:?}"));
    };
