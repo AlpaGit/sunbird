@@ -649,7 +649,8 @@ pub fn dm_row(ix: &Index<'_>) -> Found<DmRow> {
          .and_then(|incoming| super::gpui::argument_spill(ix, &code.steps, call, base, incoming));
       (some, user, Recipient::Frame(frame), window)
    } else {
-      let (some, user) = dm_props(isa, &code.steps).ok_or("DM recipient props not decoded")?;
+      let (some, user) = dm_props(isa, &code.steps)
+         .ok_or_else(|| format!("DM recipient props not decoded in {:#x}", row.start))?;
       (some, user, Recipient::Props { child }, None)
    };
    Ok(DmRow {
@@ -765,8 +766,11 @@ fn dm_props(isa: Isa, steps: &[Step]) -> Option<(usize, usize)> {
 /// Whether `reg` is tested as an `Option` tag within 4 steps of `from`, or
 /// of its reload after a spill to the stack while it lives (macOS keeps it in a
 /// callee-saved register and spills it long after, Windows spills it below
-/// `x29`).
+/// `x29`), or through a register copy while one lives (Windows 2.0.100825
+/// keeps it in a callee-saved register and tests a copy 280 steps later).
 fn tested(steps: &[Step], from: usize, reg: Reg) -> bool {
+   /// Past the 280 steps Windows 2.0.100825 keeps the copy.
+   const KEPT: usize = 0x200;
    let within = |from: usize, reg: Reg| {
       for step in steps.iter().skip(from).take(4) {
          if matches!(step.native, Native::Arm64(Insn::Tbz { rt, bit: 0, .. } | Insn::Cbz { rt, .. }) if rt == reg)
@@ -816,6 +820,31 @@ fn tested(steps: &[Step], from: usize, reg: Reg) -> bool {
          _ => None,
       }
    });
+   let copied = || {
+      let mut held = 1u32 << reg;
+      for step in steps.iter().skip(from).take(KEPT) {
+         if let Native::Arm64(Insn::Tbz { rt, bit: 0, .. } | Insn::Cbz { rt, .. }) = step.native
+            && held & 1 << rt != 0
+         {
+            return true;
+         }
+         let moved = match step.op {
+            Op::Move { dst, src } if held & 1 << src != 0 => Some(dst),
+            _ => None,
+         };
+         held &= !step.writes;
+         if flow::calls(step) {
+            held &= !Isa::Aarch64.caller_saved();
+         }
+         if let Some(dst) = moved {
+            held |= 1 << dst;
+         }
+         if held == 0 {
+            return false;
+         }
+      }
+      false
+   };
    within(from, reg)
       || spill.is_some_and(|spill| {
          steps.iter().enumerate().skip(from).any(|(at, step)| {
@@ -823,6 +852,7 @@ fn tested(steps: &[Step], from: usize, reg: Reg) -> bool {
                if (base, offset) == spill && within(at + 1, loaded))
          })
       })
+      || copied()
 }
 
 /// The call from `from` on whose return slot holds what is at the stack
