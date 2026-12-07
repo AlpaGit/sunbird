@@ -164,12 +164,23 @@ struct Put {
 pub fn folder_grid(ix: &Index<'_>, img_new: usize) -> Found<FolderGrid> {
    /// How far past a load of the id in the folder its grid call comes.
    const NAME_REACH: usize = 0x80;
+   /// The longest outlined stub, in instructions.
+   const OUTLINED: usize = 12;
    let folders = rail::loader(ix, rail::FOLDER)?;
+   // macOS 2.0.100825 loads the id in an outlined stub, which stands for
+   // the calls to it.
    let loads = ix
       .text(MEDIA_BADGE)
       .into_iter()
       .flat_map(|at| ix.loads_of(at..at + 1))
-      .map(|(site, _)| site)
+      .flat_map(|(site, _)| {
+         match ix.function(site) {
+            Some(stub) if ix.outlined(stub.start, OUTLINED).is_some() => {
+               ix.call_sites(stub.start)
+            },
+            _ => vec![site],
+         }
+      })
       .collect::<Vec<_>>();
    let called_from_folders = |func: usize| {
       ix.func(func).is_ok_and(|func| {

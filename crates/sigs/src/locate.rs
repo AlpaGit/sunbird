@@ -2394,7 +2394,8 @@ pub fn stack_arity(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
 /// [`crate::index::flow::walk`] needs to place its stack slots.
 #[must_use]
 pub fn framed_steps(func: &Func<'_>) -> Vec<crate::index::Step> {
-   let mut steps = func.steps();
+   // macOS openings save registers and move `sp` in an outlined stub.
+   let mut steps = func.flat_steps();
    // An arm64 opening can move `sp` with a single pre-indexed `str`, which
    // `Op` leaves out.
    for step in &mut steps {
