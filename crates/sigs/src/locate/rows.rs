@@ -279,25 +279,49 @@ fn handed_id(
 
 /// The call adding the node the builder call at `built` returned to the row:
 /// the row spills the node, copies it into a frame struct, and hands the
-/// struct's address to the next call as its second argument.
+/// struct's address to the next call as its second argument. Linux
+/// 2.0.100825 keeps the node in a callee-saved register instead, storing it
+/// into the struct straight from there.
 fn adds_name(isa: Isa, code: &Code, built: usize) -> Option<usize> {
    let second = isa.arg(1)?;
    let end = code.steps.len();
-   let stored = |from: usize, reg: Reg| {
-      (from + 1..end.min(from + NEAR)).find_map(|at| {
-         let (value, base, offset) = store(&code.steps[at])?;
-         (value == reg)
-            .then(|| code.stack(at, base, offset))
-            .flatten()
-            .map(|slot| (at, slot))
+   let stored_within = |from: usize, reach: usize, reg: Reg| {
+      (from + 1..end.min(from + reach))
+         .take_while(|&at| at == from + 1 || code.steps[at - 1].writes & 1 << reg == 0)
+         .find_map(|at| {
+            let (value, base, offset) = store(&code.steps[at])?;
+            (value == reg)
+               .then(|| code.stack(at, base, offset))
+               .flatten()
+               .map(|slot| (at, slot))
+         })
+   };
+   let stored = |from: usize, reg: Reg| stored_within(from, NEAR, reg);
+   let reloaded = || {
+      let (spilled, slot) = stored(built, isa.ret())?;
+      (spilled + 1..end.min(spilled + CHILD_REACH)).find_map(|at| {
+         let (reg, base, offset) = load(&code.steps[at])?;
+         (code.stack(at, base, offset) == Some(slot)).then_some((at, reg))
       })
    };
-   let (spilled, slot) = stored(built, isa.ret())?;
-   let (loaded, reg) = (spilled + 1..end.min(spilled + CHILD_REACH)).find_map(|at| {
-      let (reg, base, offset) = load(&code.steps[at])?;
-      (code.stack(at, base, offset) == Some(slot)).then_some((at, reg))
-   })?;
-   let (copied, field) = stored(loaded, reg)?;
+   let held = || {
+      (built + 1..end.min(built + NEAR)).find_map(|at| {
+         match code.steps[at].op {
+            Op::Move { dst, src }
+               if src == isa.ret() && SAVED.iter().any(|&(reg, _)| reg == dst) =>
+            {
+               Some((at, dst))
+            },
+            _ => None,
+         }
+      })
+   };
+   let (copied, field) = reloaded()
+      .and_then(|(loaded, reg)| stored(loaded, reg))
+      .or_else(|| {
+         let (moved, reg) = held()?;
+         stored_within(moved, CHILD_REACH, reg)
+      })?;
    (copied + 1..end.min(copied + CALL_REACH))
       .find(|&at| callee(&code.steps[at]).is_some())
       .filter(|&at| {
