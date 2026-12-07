@@ -201,7 +201,14 @@ pub fn assets() -> String {
 /// The running channel's `discord.json`, the Discord builds its release is
 /// tested with. Blocks on the network.
 pub fn discord_builds() -> Result<Vec<u8>, crate::fetch::FetchError> {
-   discord_builds_with(channel(), crate::fetch::get)
+   discord_builds_of(channel())
+}
+
+/// `channel`'s `discord.json`, which may not be the running one: switching
+/// channels checks the Discord build the target is tested with first.
+/// Blocks on the network.
+pub fn discord_builds_of(channel: Channel) -> Result<Vec<u8>, crate::fetch::FetchError> {
+   discord_builds_with(channel, crate::fetch::get)
 }
 
 /// [`discord_builds`] over `get`. Archives built before the channels had

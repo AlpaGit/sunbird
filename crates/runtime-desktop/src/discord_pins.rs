@@ -13,6 +13,8 @@ use std::{
    },
 };
 
+use phoenix_runtime::update::Channel;
+
 /// This OS's key in `distros`.
 pub const KEY: &str = match (
    cfg!(windows),
@@ -37,7 +39,9 @@ const OS: &str = if cfg!(windows) {
 /// This Sunbird's release.
 pub const SUNBIRD: &str = env!("CARGO_PKG_VERSION");
 /// Points the pins at a server on this machine for testing, as `SUNBIRD_SITE`
-/// does for the launchers, whatever the channel.
+/// does for the launchers. A `{channel}` in it is replaced by the channel's
+/// name, so a test can serve each channel its own pins; without one, every
+/// channel reads the same file.
 const LOCAL_BUILDS: &str = "SUNBIRD_DISCORD_BUILDS";
 
 #[derive(serde::Deserialize)]
@@ -146,16 +150,34 @@ impl Pins {
 
 static LAST: Mutex<Option<Pins>> = Mutex::new(None);
 
-/// Reads `discord.json`, a few hundred bytes. Blocks on the network.
+/// Reads the running channel's `discord.json`, a few hundred bytes. Blocks on
+/// the network.
 pub fn fetch() -> Result<Pins, String> {
-   let body = local_origin()
-      .map_or_else(phoenix_runtime::update::discord_builds, |_| {
-         phoenix_runtime::fetch::get(&std::env::var(LOCAL_BUILDS).unwrap_or_default())
-      })
-      .map_err(|err| err.to_string())?;
-   let pins = Pins::parse(&body)?;
+   let pins = fetch_for(phoenix_runtime::update::channel())?;
    *LAST.lock().unwrap_or_else(PoisonError::into_inner) = Some(pins.clone());
    Ok(pins)
+}
+
+/// Reads `channel`'s `discord.json`, which [`last`] doesn't keep. Blocks on
+/// the network.
+pub fn fetch_for(channel: Channel) -> Result<Pins, String> {
+   let body = match local_origin() {
+      Some(_) => {
+         let url = std::env::var(LOCAL_BUILDS).unwrap_or_default();
+         phoenix_runtime::fetch::get(&local_url(&url, channel))
+      },
+      None => phoenix_runtime::update::discord_builds_of(channel),
+   }
+   .map_err(|err| err.to_string())?;
+   Pins::parse(&body)
+}
+
+/// What a [`LOCAL_BUILDS`] URL has in place of the channel's name.
+const CHANNEL_SLOT: &str = "{channel}";
+
+/// A [`LOCAL_BUILDS`] URL for `channel`.
+fn local_url(url: &str, channel: Channel) -> String {
+   url.replace(CHANNEL_SLOT, channel.name())
 }
 
 /// The pins from the last [`fetch`].
@@ -253,6 +275,25 @@ mod tests {
          format!("Sunbird {SUNBIRD} is tested with Discord 2.0.100825 and 0.1.0.2498.")
       );
       assert_eq!(Pins::default().summary(None), "");
+   }
+
+   #[test]
+   fn serves_each_channel_its_own_local_pins() {
+      assert_eq!(
+         local_url(
+            &format!("http://127.0.0.1:8123/{CHANNEL_SLOT}/discord.json"),
+            Channel::Prerelease
+         ),
+         "http://127.0.0.1:8123/prerelease/discord.json"
+      );
+      assert_eq!(
+         local_url("http://127.0.0.1:8123/discord.json", Channel::Prerelease),
+         "http://127.0.0.1:8123/discord.json"
+      );
+      assert_eq!(
+         origin_of(&format!("http://127.0.0.1:8123/{CHANNEL_SLOT}.json")).as_deref(),
+         Some("http://127.0.0.1:8123")
+      );
    }
 
    #[test]
