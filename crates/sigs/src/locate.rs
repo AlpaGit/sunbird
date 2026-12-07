@@ -428,6 +428,21 @@ pub(crate) struct Copied {
    pub len:  usize,
 }
 
+/// Whether `step` is an x86 `rep movsb`, which copies `rcx` bytes from `rsi`
+/// to `rdi`.
+#[cfg(desktop_locators)]
+pub(crate) fn rep_movsb(ix: &Index<'_>, step: &Step) -> bool {
+   matches!(step.native, Native::X86(iced_x86::Mnemonic::Movsb))
+      && ix
+         .image
+         .read(step.at, usize::from(step.len))
+         .is_some_and(|code| {
+            iced_x86::Decoder::new(64, code, iced_x86::DecoderOptions::NONE)
+               .decode()
+               .has_rep_prefix()
+         })
+}
+
 /// Every copy of a constant length: x86 `rep movsb` (into `rdi`, `rcx`
 /// bytes), or `memcpy(dest, src, len)` through a call, a tail jump or an
 /// arm64 `br` veneer.
@@ -438,15 +453,6 @@ pub(crate) fn copies(ix: &Index<'_>, steps: &[Step], regs: &[Regs]) -> Vec<Copie
    const RCX: Reg = 1;
    let (Some(dest), Some(src), Some(len)) = (ix.isa.arg(0), ix.isa.arg(1), ix.isa.arg(2)) else {
       return Vec::new();
-   };
-   let repeats = |step: &Step| {
-      ix.image
-         .read(step.at, usize::from(step.len))
-         .is_some_and(|code| {
-            iced_x86::Decoder::new(64, code, iced_x86::DecoderOptions::NONE)
-               .decode()
-               .has_rep_prefix()
-         })
    };
    steps
       .iter()
@@ -462,7 +468,7 @@ pub(crate) fn copies(ix: &Index<'_>, steps: &[Step], regs: &[Regs]) -> Vec<Copie
             return None;
          }
          let (to, from, bytes) = match step.native {
-            Native::X86(iced_x86::Mnemonic::Movsb) if repeats(step) => (RDI, RSI, RCX),
+            _ if rep_movsb(ix, step) => (RDI, RSI, RCX),
             Native::Arm64(Insn::Br { .. }) => (dest, src, len),
             _ if flow::calls(step) || matches!(step.op, Op::Jump(_)) => (dest, src, len),
             _ => return None,

@@ -249,6 +249,9 @@ pub fn folder_grid(ix: &Index<'_>, img_new: usize) -> Found<FolderGrid> {
 
 /// The one call in `grid` taking a frame slot that holds a layer.
 fn layer_push(ix: &Index<'_>, grid: usize) -> Found<(usize, LayerLayout)> {
+   const RDI: Reg = 7;
+   const RSI: Reg = 6;
+   const RCX: Reg = 1;
    let isa = ix.isa;
    let (Some(out), Some(this), Some(arg)) = (isa.slot(), isa.slot_arg(0), isa.slot_arg(1)) else {
       return Err("no registers for a layer push".to_owned());
@@ -316,6 +319,21 @@ fn layer_push(ix: &Index<'_>, grid: usize) -> Found<(usize, LayerLayout)> {
          _ if flow::calls(step) => {
             puts.clear();
             moved.clear();
+         },
+         // macOS x86 2.0.100825 copies the layer it built into the slot it
+         // pushes with a `rep movsb`.
+         _ if crate::locate::rep_movsb(ix, step) => {
+            if let (Val::Stack(to), Val::Stack(from), Val::Imm(len)) =
+               (val(RDI), val(RSI), val(RCX))
+            {
+               let words = usize::try_from(len).map_or(0, |len| len.min(LAYER_BYTES) / 8);
+               moved.extend(
+                  (0..)
+                     .step_by(8)
+                     .take(words)
+                     .map(|past: isize| (to + past, from + past)),
+               );
+            }
          },
          _ => {},
       }
