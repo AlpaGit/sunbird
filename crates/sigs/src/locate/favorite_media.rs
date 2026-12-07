@@ -278,7 +278,10 @@ fn at_offset(value: i64) -> Found<usize> {
 /// The source `String` and the `f32` width, height and radius one of the
 /// render's calls takes: the String's pointer and length as consecutive
 /// integer arguments, the floats as consecutive float arguments. The media
-/// id travels next to a pointer the same way, so no String holds it.
+/// id travels next to a pointer the same way, so no String holds it. Only the
+/// calls taking the size are searched for the String, since the stack
+/// arguments read past a call's own can hold stale field copies (Linux
+/// 2.0.100825).
 fn media_args(flow: &Flow, id: i64) -> Found<(usize, usize)> {
    let field = |v: Option<Val>| {
       match v {
@@ -286,9 +289,20 @@ fn media_args(flow: &Flow, id: i64) -> Found<(usize, usize)> {
          _ => None,
       }
    };
+   let sized = |c: &flow::Call| {
+      c.floats()
+         .windows(3)
+         .filter_map(|w| {
+            let width = field(w[0])?;
+            (field(w[1]) == Some(width + 4) && field(w[2]) == Some(width + 8)).then_some(width)
+         })
+         .collect::<Vec<_>>()
+   };
+   let size = only(flow.calls.iter().flat_map(sized).collect(), "video sizes")?;
    let src = flow
       .calls
       .iter()
+      .filter(|c| sized(c).contains(&size))
       .flat_map(|c| c.ints().windows(2))
       .filter_map(|w| {
          let (ptr, len) = (field(w[0])?, field(w[1])?);
@@ -297,19 +311,7 @@ fn media_args(flow: &Flow, id: i64) -> Found<(usize, usize)> {
             .flatten()
       })
       .collect();
-   let size = flow
-      .calls
-      .iter()
-      .flat_map(|c| c.floats().windows(3))
-      .filter_map(|w| {
-         let width = field(w[0])?;
-         (field(w[1]) == Some(width + 4) && field(w[2]) == Some(width + 8)).then_some(width)
-      })
-      .collect();
-   Ok((
-      at_offset(only(src, "video sources")?)?,
-      at_offset(only(size, "video sizes")?)?,
-   ))
+   Ok((at_offset(only(src, "video sources")?)?, at_offset(size)?))
 }
 
 /// The render's `into_any(out, root)` calls on its return slot each follow
