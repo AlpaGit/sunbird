@@ -1001,11 +1001,12 @@ pub const LOCATORS: &[Locator] = &[
          let section = settings::settings_section(ix)?;
          let title = settings::settings_title(ix, section.page_offset)?;
          Ok(format!(
-            "name {:#x}, translate {:#x}, header {}, call {:#x}, state arg {}",
+            "name {:#x}, translate {:#x}, header {}, call {:#x}, {} arg {}",
             title.name,
             title.translate,
             hookable(ix, title.header)?,
             title.call,
+            if title.takes_page { "page" } else { "state" },
             title.state_arg
          ))
       },

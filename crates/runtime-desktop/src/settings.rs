@@ -8,7 +8,8 @@
 //!    with Discord's own label and content.
 //! 2. The sidebar's entry push gets a **Sunbird Settings** category with native
 //!    rows built by Log Out's constructor, inserted after Experience, and
-//!    `host::section` (the one loader of `account-loading`) draws
+//!    `host::section` (the one loader of the Privacy and Notifications pages'
+//!    loading ids) draws
 //!    [`gpui::render_sunbird_page`] instead of the active page while Sunbird is
 //!    open.
 //! 3. Discord's page-changed handler, which the page setters a sidebar row runs
@@ -120,7 +121,7 @@ struct Untranslated {
    zero: usize,
 }
 
-/// The settings header's render on arm64, see
+/// The settings header's render on arm64, or 2.0.100825's title helper, see
 /// [`locate::SettingsTitle::header`]. It reads up to four arguments, so the
 /// detour forwards four, or the render gets whatever the detour left in `x3`.
 type HeaderFn = unsafe extern "C" fn(*mut c_void, usize, usize, usize, usize) -> *mut c_void;
@@ -255,6 +256,8 @@ static ORIG_PAGE_CHANGED: OnceLock<PageChangedFn> = OnceLock::new();
 static PAGE_OFFSET: AtomicUsize = AtomicUsize::new(0);
 /// [`locate::SettingsTitle::state_arg`].
 static HEADER_STATE_ARG: AtomicUsize = AtomicUsize::new(0);
+/// [`locate::SettingsTitle::takes_page`].
+static HEADER_TAKES_PAGE: AtomicBool = AtomicBool::new(false);
 
 /// Whether [`install`] hooked the section render that draws Sunbird's page.
 pub fn hooked() -> bool {
@@ -304,8 +307,8 @@ fn relabel(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       return;
    };
    // SAFETY: exact-length string patches from `prepare`, before Discord's
-   // threads run. The id ends in the suffix, so it becomes `DESKTOP_SUNBIRD` or
-   // `SUNBIRD`.
+   // threads run. The id holds the suffix, so it becomes `DESKTOP_SUNBIRD`,
+   // `DESKTOP_SUNBIRD_DEV` or `SUNBIRD`.
    let written = unsafe {
       image
          .write_code(label.name, NAME)
@@ -572,6 +575,7 @@ fn hook_header(
       )
    }?;
    HEADER_STATE_ARG.store(title.state_arg, Ordering::Release);
+   HEADER_TAKES_PAGE.store(title.takes_page, Ordering::Release);
    let _ = ORIG_HEADER.set(header);
    Some(name)
 }
@@ -638,14 +642,25 @@ unsafe extern "C" fn header_detour(
    let Some(orig) = ORIG_HEADER.get().copied() else {
       return sret;
    };
-   let state = [a0, a1, a2, a3]
+   let arg = [a0, a1, a2, a3]
       .get(HEADER_STATE_ARG.load(Ordering::Acquire))
-      .map_or(ptr::null_mut(), |&arg| ptr::with_exposed_provenance_mut::<u8>(arg));
-   if OPEN.load(Ordering::Acquire) && !state.is_null() {
-      // SAFETY: `state` is Discord's live settings state, which holds the
-      // active page byte at the offset `host::section` reads it at.
-      let page = unsafe { *state.add(PAGE_OFFSET.load(Ordering::Acquire)) };
-      TITLE_PAGE.store(u16::from(page), Ordering::Release);
+      .copied();
+   if OPEN.load(Ordering::Acquire)
+      && let Some(arg) = arg
+   {
+      let page = if HEADER_TAKES_PAGE.load(Ordering::Acquire) {
+         // The page arrives in the low byte of its register.
+         Some(arg.to_le_bytes()[0])
+      } else {
+         let state = ptr::with_exposed_provenance_mut::<u8>(arg);
+         // SAFETY: a non-null `state` is Discord's live settings state, which
+         // holds the active page byte at the offset `host::section` reads it
+         // at.
+         (!state.is_null()).then(|| unsafe { *state.add(PAGE_OFFSET.load(Ordering::Acquire)) })
+      };
+      if let Some(page) = page {
+         TITLE_PAGE.store(u16::from(page), Ordering::Release);
+      }
    }
    // SAFETY: forwards all arguments verbatim to the original render.
    let out = unsafe { orig(sret, a0, a1, a2, a3) };

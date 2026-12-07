@@ -29,11 +29,13 @@ use crate::{
    only,
 };
 
-/// Page 24's sidebar name `Phoenix` and its id, both relabeled in place.
+/// Page 24's sidebar name `Phoenix` (or `Phoenix Dev`) and its id, both
+/// relabeled in place.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SettingsLabel {
    pub name:   usize,
-   /// The id literal the code loads, `DESKTOP_PHOENIX` or `PHOENIX`.
+   /// The id literal the code loads, `DESKTOP_PHOENIX`, `DESKTOP_PHOENIX_DEV`
+   /// or `PHOENIX`.
    pub id:     usize,
    /// The `PHOENIX` that ends the id.
    pub suffix: usize,
@@ -42,16 +44,30 @@ pub struct SettingsLabel {
    pub func:   usize,
 }
 
-/// The function that loads both an id ending in `PHOENIX` and a `Phoenix`
-/// name.
+/// The page-name function: it loads an id holding `PHOENIX`, a `Phoenix`
+/// name, and Language & Time's id.
 ///
 /// COFF and Mach-O builds pack them as `PhoenixDESKTOP_PHOENIX`, ELF
 /// builds place them apart, and Linux builds after 2233 drop `DESKTOP_`.
+/// Development builds (2.0.100825) name the page `Phoenix Dev`, id
+/// `DESKTOP_PHOENIX_DEV`, while Windows and macOS System page names carry a
+/// plain `PhoenixPHOENIX` that only lacks Language & Time.
 pub fn settings_label(ix: &Index<'_>) -> Found<SettingsLabel> {
    const NAME: &[u8] = b"Phoenix";
+   const DEV: &[u8] = b" Dev";
    const ID: &[u8] = b"PHOENIX";
    const PREFIX: &[u8] = b"DESKTOP_";
+   const SIBLING: &[u8] = b"LANGUAGE_AND_TIME";
 
+   let names_page = |name: usize| {
+      let after = name + NAME.len();
+      let after = if ix.image.read(after, DEV.len()) == Some(DEV) {
+         after + DEV.len()
+      } else {
+         after
+      };
+      ix.image.read(name, NAME.len()) == Some(NAME) && !continues_prose(ix, after)
+   };
    let mut found = Vec::new();
    for suffix in ix.text(ID) {
       let prefixed = suffix
@@ -59,11 +75,14 @@ pub fn settings_label(ix: &Index<'_>) -> Found<SettingsLabel> {
          .filter(|&start| ix.image.read(start, PREFIX.len()) == Some(PREFIX));
       for id in prefixed.into_iter().chain([suffix]) {
          for func in ix.loaders(id..id + 1) {
-            let names = func
-               .loads()
-               .into_iter()
-               .filter(|&name| ix.image.read(name, NAME.len()) == Some(NAME))
-               .filter(|&name| !continues_prose(ix, name + NAME.len()));
+            let loads = func.loads();
+            if !loads
+               .iter()
+               .any(|&at| ix.image.read(at, SIBLING.len()) == Some(SIBLING))
+            {
+               continue;
+            }
+            let names = loads.into_iter().filter(|&name| names_page(name));
             found.extend(names.map(|name| (name, id, suffix, func.start)));
          }
       }
@@ -200,43 +219,46 @@ pub struct Section {
    pub page_offset: usize,
 }
 
-/// The one function that loads `account-loading`, and its first byte read
-/// off `self` or a copy of it at an offset a page byte sits at.
+/// The one function that loads both the Privacy and Notifications pages'
+/// loading ids, and the page byte it reads first.
+///
+/// The byte is read off `self` or a copy of it, at an offset a page byte sits
+/// at. 2.0.100825 dropped `account-loading`, which this used to find it by
+/// alone.
 pub fn settings_section(ix: &Index<'_>) -> Found<Section> {
    const HEAD: usize = 96;
 
-   let func = ix.literal(b"account-loading").one("account-loading load")?;
+   let func = ix
+      .literal(b"privacy-loading")
+      .and(&ix.literal(b"notifications-loading"))
+      .one("settings page loading ids load")?;
    // The hidden return pointer takes the first argument register on x86-64
    // and x8 on arm64, so `self` arrives second or first.
    let this = ix.isa.slot_arg(0).ok_or("no self register")?;
-   let mut copies = vec![this];
-   let page_offset = func
-      .flat_steps()
-      .iter()
-      .take(HEAD)
-      .find_map(|step| {
-         match step.op {
-            Op::Move { dst, src } if copies.contains(&src) => copies.push(dst),
-            // Build 2383 compares the byte in place.
-            Op::Load {
-               base,
-               offset,
-               size: 1,
-               ..
-            }
-            | Op::CmpMem {
-               base,
-               offset,
-               size: 1,
-               ..
-            } if copies.contains(&base) && (0x100..0x2000).contains(&offset) => {
-               return usize::try_from(offset).ok();
-            },
-            _ => {},
+   // 2.0.100825 Linux spills `self` and reloads it before the read.
+   let steps = func.flat_steps();
+   let mut page_offset = None;
+   flow::follow(ix.isa, &steps[..steps.len().min(HEAD)], this, |step, holds| {
+      match step.op {
+         // Build 2383 compares the byte in place.
+         Op::Load {
+            base,
+            offset,
+            size: 1,
+            ..
          }
-         None
-      })
-      .ok_or("settings section active page load not found")?;
+         | Op::CmpMem {
+            base,
+            offset,
+            size: 1,
+            ..
+         } if page_offset.is_none() && holds(base) && (0x100..0x2000).contains(&offset) => {
+            page_offset = usize::try_from(offset).ok();
+         },
+         _ => {},
+      }
+   });
+   let page_offset = page_offset.ok_or("settings section active page load not found")?;
    Ok(Section {
       func: func.start,
       page_offset,
@@ -382,40 +404,62 @@ fn category_kind(ix: &Index<'_>, addr: usize, key: &[u8]) -> Option<usize> {
    (kind <= 1 && len == key.len() && ix.image.read(text, len) == Some(key)).then_some(kind)
 }
 
-#[expect(
-   clippy::too_many_lines,
-   reason = "locates the row, its push and its click in one pass"
-)]
-pub fn settings_sidebar_rows(ix: &Index<'_>, page_offset: usize) -> Found<SidebarRows> {
+/// The sidebar render, its steps, and Log Out's row constructor and push.
+///
+/// 2.0.100825 also loads `us-logout` in a two-call id formatter, so the render
+/// is the one loader that builds a row and pushes it through a push it runs
+/// for every entry.
+fn sidebar_render<'ix>(ix: &'ix Index<'ix>) -> Found<(Func<'ix>, Vec<Step>, usize, usize)> {
    const ID: &[u8] = b"us-logout";
    // Pages, headers, separators and Log Out all go through the push.
    const PUSHES: usize = 3;
 
-   let sidebar = ix.literal(ID).one("us-logout load")?;
-   let steps = sidebar.steps();
-   let load = steps
-      .iter()
-      .position(|step| {
-         matches!(step.op, Op::Addr { target, .. } if ix.image.read(target, ID.len()) == Some(ID))
-      })
-      .ok_or("the sidebar never takes us-logout's address")?;
-   let mut calls = steps[load..].iter().filter_map(|step| {
-      match step.op {
-         Op::Call(target) => sidebar.through_outlined(target),
-         _ => None,
+   let decode = |sidebar: &Func<'ix>| -> Found<(Vec<Step>, usize, usize)> {
+      let steps = sidebar.steps();
+      let load = steps
+         .iter()
+         .position(|step| {
+            matches!(step.op, Op::Addr { target, .. }
+               if ix.image.read(target, ID.len()) == Some(ID))
+         })
+         .ok_or("the sidebar never takes us-logout's address")?;
+      let mut calls = steps[load..].iter().filter_map(|step| {
+         match step.op {
+            Op::Call(target) => sidebar.through_outlined(target),
+            _ => None,
+         }
+      });
+      let (Some(row), Some(push)) = (calls.next(), calls.next()) else {
+         return Err("Log Out's row is never built and pushed".into());
+      };
+      let pushes = sidebar
+         .calls()
+         .iter()
+         .filter(|&&callee| callee == push)
+         .count();
+      if pushes < PUSHES {
+         return Err(format!("sidebar entry push {push:#x} runs {pushes} times"));
       }
-   });
-   let (Some(row), Some(push)) = (calls.next(), calls.next()) else {
-      return Err("Log Out's row is never built and pushed".into());
+      Ok((steps, row, push))
    };
-   let pushes = sidebar
-      .calls()
-      .iter()
-      .filter(|&&callee| callee == push)
-      .count();
-   if pushes < PUSHES {
-      return Err(format!("sidebar entry push {push:#x} runs {pushes} times"));
+   let mut found = Vec::new();
+   let mut last = None;
+   for sidebar in ix.literal(ID).iter() {
+      match decode(sidebar) {
+         Ok((steps, row, push)) => found.push((*sidebar, steps, row, push)),
+         Err(err) => last = Some(err),
+      }
    }
+   if found.len() > 1 {
+      return Err(format!("sidebar render matched {} times", found.len()));
+   }
+   found
+      .pop()
+      .ok_or_else(|| last.unwrap_or_else(|| "us-logout load matched 0 times".into()))
+}
+
+pub fn settings_sidebar_rows(ix: &Index<'_>, page_offset: usize) -> Found<SidebarRows> {
+   let (sidebar, steps, row, push) = sidebar_render(ix)?;
    let entry_size = ix
       .func(push)?
       .steps()
@@ -519,7 +563,8 @@ pub struct SettingsTitle {
    /// `{ptr, len, 1, 0}`.
    pub translate: usize,
    /// The pane header's render, `fn(state, ..) -> Header` through the return
-   /// slot on Windows and macOS, a closure Linux inlines it into.
+   /// slot on Windows and macOS, a closure Linux inlines it into, or the
+   /// title helper ([`SettingsTitle::takes_page`]).
    pub header:    usize,
    /// The header's call of the page-name function for the title.
    pub call:      usize,
@@ -527,6 +572,9 @@ pub struct SettingsTitle {
    /// page from: the first on macOS before 2498, else the second, after a
    /// closure slot the header takes.
    pub state_arg: usize,
+   /// Whether `header` is 2.0.100825's title helper, `fn(page) -> Titles`
+   /// through the return slot, whose `state_arg` is the page itself.
+   pub takes_page: bool,
 }
 
 /// The page-name function, the translate call each page's case shares (right
@@ -535,7 +583,9 @@ pub struct SettingsTitle {
 ///
 /// The header is the one caller besides the sidebar that reads the active
 /// page byte as it opens. It names the page's parent, then the page, so its
-/// last call of the page-name function is the title's.
+/// last call of the page-name function is the title's. 2.0.100825 moved both
+/// names into a helper the header passes the page byte, which [`title_helper`]
+/// finds instead.
 pub fn settings_title(ix: &Index<'_>, page_offset: usize) -> Found<SettingsTitle> {
    const SETUP: usize = 8;
    // macOS opens the header with outlined saves, and Windows arm64 with a
@@ -560,7 +610,7 @@ pub fn settings_title(ix: &Index<'_>, page_offset: usize) -> Found<SettingsTitle
       .next_back()
       .ok_or("the page-name function translates nothing")?;
 
-   let sidebar = ix.literal(b"us-logout").one("us-logout load")?.start;
+   let sidebar = sidebar_render(ix)?.0.start;
    let page = isize::try_from(page_offset).map_err(|err| err.to_string())?;
    // Windows arm64 spills more registers before the read.
    let head = if ix.isa == crate::index::Isa::Aarch64 && ix.image.format == Format::Pe {
@@ -575,12 +625,15 @@ pub fn settings_title(ix: &Index<'_>, page_offset: usize) -> Found<SettingsTitle
       .into_iter()
       .flat_map(|slot| ix.loads_of(slot..slot + 1))
       .map(|(site, _)| site);
-   let headers = ix
+   let callers = ix
       .call_sites(name.start)
       .into_iter()
       .chain(through)
       .filter_map(|site| ix.function(site))
       .filter(|func| func.start != sidebar)
+      .collect::<Vec<_>>();
+   let headers = callers
+      .iter()
       .filter(|func| {
          func
             .head(head)
@@ -589,7 +642,28 @@ pub fn settings_title(ix: &Index<'_>, page_offset: usize) -> Found<SettingsTitle
       })
       .map(|func| func.start)
       .collect::<Vec<_>>();
-   let header = ix.func(only(headers, "settings header")?)?;
+   let (header, state_arg, takes_page) = if headers.is_empty() {
+      let (helper, page_arg) = title_helper(ix, name.start, &callers)?;
+      (helper, page_arg, true)
+   } else {
+      let header = ix.func(only(headers, "settings header")?)?;
+      let reads_page = |arg: usize| {
+         let Some(entry) = ix.isa.arg(arg) else {
+            return false;
+         };
+         let mut reads = false;
+         let steps = header.flat_steps();
+         flow::follow(ix.isa, &steps[..steps.len().min(STATE_HEAD)], entry, |step, holds| {
+            reads |= matches!(step.op, Op::Load { base, offset, size: 1, .. }
+               if offset == page && holds(base));
+         });
+         reads
+      };
+      let state_arg = (0..4)
+         .find(|&arg| reads_page(arg))
+         .ok_or("the settings header reads the page from no argument")?;
+      (header, state_arg, false)
+   };
    let call = header
       .steps()
       .iter()
@@ -597,28 +671,45 @@ pub fn settings_title(ix: &Index<'_>, page_offset: usize) -> Found<SettingsTitle
       .map(|step| step.at)
       .next_back()
       .ok_or("the settings header never names its page")?;
-   let reads_page = |arg: usize| {
-      let Some(entry) = ix.isa.arg(arg) else {
-         return false;
-      };
-      let mut reads = false;
-      let steps = header.flat_steps();
-      flow::follow(ix.isa, &steps[..steps.len().min(STATE_HEAD)], entry, |step, holds| {
-         reads |= matches!(step.op, Op::Load { base, offset, size: 1, .. }
-            if offset == page && holds(base));
-      });
-      reads
-   };
-   let state_arg = (0..4)
-      .find(|&arg| reads_page(arg))
-      .ok_or("the settings header reads the page from no argument")?;
    Ok(SettingsTitle {
       name: name.start,
       translate,
       header: header.start,
       call,
       state_arg,
+      takes_page,
    })
+}
+
+/// The title helper and the argument its page arrives in: the caller of the
+/// page-name function that names two pages, a parent it looks up and then
+/// the page it was passed, still in the page argument at the second call.
+fn title_helper<'ix>(
+   ix: &'ix Index<'ix>,
+   name: usize,
+   callers: &[Func<'ix>],
+) -> Found<(Func<'ix>, usize)> {
+   // The page follows the return slot, which x86-64 passes first and arm64
+   // in x8.
+   let page = ix.isa.slot_arg(0).ok_or("no page register")?;
+   let arg = (0..4)
+      .find(|&arg| ix.isa.arg(arg) == Some(page))
+      .ok_or("the page register is no argument")?;
+   let helpers = callers
+      .iter()
+      .filter(|func| {
+         let steps = func.steps();
+         let mut names = Vec::new();
+         flow::follow(ix.isa, &steps, page, |step, holds| {
+            if step.op == Op::Call(name) {
+               names.push(holds(page));
+            }
+         });
+         names == [false, true]
+      })
+      .map(|func| func.start)
+      .collect::<Vec<_>>();
+   Ok((ix.func(only(helpers, "settings title helper")?)?, arg))
 }
 
 /// A Mana icon's number, by its name in a table of every icon's name, in
