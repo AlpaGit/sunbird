@@ -34,7 +34,8 @@ const GRID_SITES: usize = 2;
 pub struct FolderGrid {
    /// `fn(out: &mut BlobMask, id: &ElementId, color: &(u32, Hsla), guilds:
    /// *const Arc<Guild>, count: usize, badge: &Badge, slide: f32, usize,
-   /// usize, cx) -> out`.
+   /// usize, [name: &str,] cx) -> out`, with `name` where
+   /// [`Self::takes_name`].
    pub grid:      usize,
    /// `BlobMask::layer(out: &mut BlobMask, self: &mut BlobMask, layer:
    /// &Layer) -> out`, moving `self` into `out`.
@@ -52,6 +53,9 @@ pub struct FolderGrid {
    /// x86-64 only. arm64 sets the tag in an outlined stub the walk cannot see
    /// into, and `scale_fade` reads the same layout there.
    pub id:        Option<IdLayout>,
+   /// Whether [`Self::grid`] takes [`MEDIA_BADGE`] as a `&str` just before
+   /// `cx`, which the folder hands it since 2.0.100825.
+   pub takes_name: bool,
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -62,12 +66,15 @@ pub struct IdLayout {
 }
 
 /// A layer is its `ImageSource`, then [`FIELDS`] `u16`s: its kind, four
-/// corner radii, its offset and its size.
+/// corner radii, its offset and its size. 2.0.100825 puts a field Discord
+/// leaves zero between them.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct LayerLayout {
    /// The bytes [`FolderGrid::layer`] reads.
    pub size:   usize,
    pub source: usize,
+   /// Where the kind, the first of the [`FIELDS`], sits.
+   pub fields: usize,
    pub image:  u16,
 }
 
@@ -84,11 +91,14 @@ impl FolderGrid {
    /// The `ElementId` layout a hook with the buffer sizes above reads, from
    /// `fade` where [`Self::id`] is `None`. Win64 gives each of the ten
    /// arguments a slot, System V puts the slide in `xmm0` and three on the
-   /// stack, and arm64 uses registers, so a build adding one fails here.
+   /// stack, and arm64 uses registers, so a build adding one fails here. The
+   /// name adds two to each, spilling arm64's last two to the stack.
    pub fn check(&self, isa: Isa, fade: impl FnOnce() -> Found<ScaleFadeLayout>) -> Found<IdLayout> {
+      let name = if self.takes_name { 2 } else { 0 };
       let args = match isa {
-         Isa::X86_64 { win64: true } => Some(10),
-         Isa::X86_64 { win64: false } => Some(9),
+         Isa::X86_64 { win64: true } => Some(10 + name),
+         Isa::X86_64 { win64: false } => Some(9 + name),
+         Isa::Aarch64 if self.takes_name => Some(8 + name),
          Isa::Aarch64 => None,
          Isa::Thumb2 => return Err("no folder grid on Thumb-2".to_owned()),
       };
@@ -105,11 +115,15 @@ impl FolderGrid {
          ));
       }
       let layout = &self.layout;
-      if layout.source != SOURCE_BYTES || layout.size > LAYER_BYTES {
+      if layout.source != SOURCE_BYTES
+         || layout.size > LAYER_BYTES
+         || !(layout.source..=layout.source + 4).contains(&layout.fields)
+         || layout.fields + 2 * FIELDS > layout.size
+      {
          return Err(format!(
-            "a layer is {:#x} bytes from a {:#x} byte source, not up to {LAYER_BYTES:#x} from \
-             {SOURCE_BYTES:#x}",
-            layout.size, layout.source
+            "a layer is {:#x} bytes from a {:#x} byte source with fields at {:#x}, not up to \
+             {LAYER_BYTES:#x} from {SOURCE_BYTES:#x}",
+            layout.size, layout.source, layout.fields
          ));
       }
       let id = if let Some(id) = self.id {
@@ -142,29 +156,55 @@ struct Put {
 }
 
 /// The grid is the loader of [`MEDIA_BADGE`] that only the loader of
-/// [`rail::FOLDER`] calls, from `GRID_SITES` places. `img_new` is
-/// `img(&str)` from [`crate::locate::image::img_builders`].
+/// [`rail::FOLDER`] calls, from `GRID_SITES` places. `img_new` is `img(&str)`
+/// from [`crate::locate::image::img_builders`].
+///
+/// 2.0.100825 has the folder load the id and hand it to the grid as a `&str`,
+/// in the first call after each load.
 pub fn folder_grid(ix: &Index<'_>, img_new: usize) -> Found<FolderGrid> {
+   /// How far past a load of the id in the folder its grid call comes.
+   const NAME_REACH: usize = 0x80;
    let folders = rail::loader(ix, rail::FOLDER)?;
-   let mut loaders = ix
+   let loads = ix
       .text(MEDIA_BADGE)
       .into_iter()
       .flat_map(|at| ix.loads_of(at..at + 1))
-      .filter_map(|(site, _)| ix.function(site).map(|func| func.start))
+      .map(|(site, _)| site)
+      .collect::<Vec<_>>();
+   let called_from_folders = |func: usize| {
+      ix.func(func).is_ok_and(|func| {
+         let sites = func.flat_call_sites();
+         sites.len() == GRID_SITES
+            && sites
+               .iter()
+               .all(|&site| ix.function(site).is_some_and(|func| func.start == folders))
+      })
+   };
+   let folder_calls = ix.func(folders)?.calls_at();
+   let mut named = loads
+      .iter()
+      .filter(|&&site| ix.function(site).is_some_and(|func| func.start == folders))
+      .map(|&load| {
+         folder_calls
+            .iter()
+            .find(|&&(site, _)| site > load)
+            .filter(|&&(site, _)| site - load <= NAME_REACH)
+            .map(|&(_, callee)| callee)
+      })
+      .collect::<Option<Vec<_>>>()
+      .unwrap_or_default();
+   named.sort_unstable();
+   named.dedup();
+   named.retain(|&callee| called_from_folders(callee));
+   let mut loaders = loads
+      .iter()
+      .filter_map(|&site| ix.function(site).map(|func| func.start))
+      .filter(|&loader| loader != folders && called_from_folders(loader))
       .collect::<Vec<_>>();
    loaders.sort_unstable();
    loaders.dedup();
-   let mut grids = Vec::new();
-   for &loader in &loaders {
-      let sites = ix.func(loader)?.flat_call_sites();
-      if sites.len() == GRID_SITES
-         && sites
-            .iter()
-            .all(|&site| ix.function(site).is_some_and(|func| func.start == folders))
-      {
-         grids.push(loader);
-      }
-   }
+   let takes_name = !named.is_empty();
+   let grids = if takes_name { named } else { loaders };
    let grid = one(
       &format!("the folder grid {folders:#x} calls from {GRID_SITES} places"),
       &grids,
@@ -173,7 +213,7 @@ pub fn folder_grid(ix: &Index<'_>, img_new: usize) -> Found<FolderGrid> {
 
    let (layer, mut layout) = layer_push(ix, grid)?;
    let (size, mask_size) = push_sizes(ix, layer)?;
-   let least = layout.source + 2 * FIELDS;
+   let least = layout.fields + 2 * FIELDS;
    if size < least {
       return Err(format!(
          "{layer:#x} copies {size:#x} bytes of a layer sized at {least:#x} or more"
@@ -192,6 +232,7 @@ pub fn folder_grid(ix: &Index<'_>, img_new: usize) -> Found<FolderGrid> {
       id: (ix.isa != Isa::Aarch64)
          .then(|| id_layout(ix, folder_id))
          .transpose()?,
+      takes_name,
    })
 }
 
@@ -298,24 +339,36 @@ fn built_at(moved: &[(isize, isize)], slot: isize) -> Option<isize> {
 }
 
 /// A field holds the last store touching it only when that store covers
-/// exactly it, since the walk does not rebuild a wider or shifted one.
+/// exactly it, since the walk does not rebuild a wider or shifted one. The
+/// radii and offset need only be written, which 2.0.100825 does for the four
+/// radii at once.
 fn layer_layouts(puts: &[Put], slot: isize) -> Vec<LayerLayout> {
-   let at = |offset: isize, size: u8| {
+   let last = |offset: isize, size: u8| {
       let (start, end) = (slot + offset, slot + offset + isize::from(size));
       puts
          .iter()
          .rev()
          .find(|put| put.at < end && start < put.at + isize::from(put.size))
-         .filter(|put| put.at == start && put.size == size)
+         .map(|put| (put, start, end))
+   };
+   let at = |offset: isize, size: u8| {
+      last(offset, size)
+         .filter(|&(put, start, _)| put.at == start && put.size == size)
+         .map(|(put, ..)| put)
+   };
+   let covered = |offset: isize| {
+      last(offset, 2)
+         .is_some_and(|(put, start, end)| put.at <= start && end <= put.at + isize::from(put.size))
    };
    (8..=MAX_SOURCE)
       .step_by(8)
-      .filter_map(|source| {
-         let image = u16::try_from(at(source, 2)?.value?).ok()?;
-         if !(1..=6).all(|field| at(source + 2 * field, 2).is_some()) {
+      .flat_map(|source| [(source, source), (source, source + 4)])
+      .filter_map(|(source, fields)| {
+         let image = u16::try_from(at(fields, 2)?.value?).ok()?;
+         if !(1..=6).all(|field| covered(fields + 2 * field)) {
             return None;
          }
-         let extent = at(source + 14, 4)?.value?;
+         let extent = at(fields + 14, 4)?.value?;
          let (width, height) = (extent & 0xFFFF, extent >> 16);
          if width != height || width == 0 {
             return None;
@@ -323,6 +376,7 @@ fn layer_layouts(puts: &[Put], slot: isize) -> Vec<LayerLayout> {
          Some(LayerLayout {
             size: 0,
             source: usize::try_from(source).ok()?,
+            fields: usize::try_from(fields).ok()?,
             image,
          })
       })
@@ -582,6 +636,28 @@ mod tests {
       let layouts = layer_layouts(&puts, SLOT);
       assert_eq!(layouts.len(), 1);
       assert_eq!(layouts[0].source, 0x20);
+      assert_eq!(layouts[0].fields, 0x20);
+   }
+
+   #[test]
+   fn radii_stored_at_once_after_a_gap_still_read() {
+      let put = |at: isize, size: u8, value: Option<u64>| {
+         Put {
+            at: SLOT + at,
+            size,
+            value,
+         }
+      };
+      let puts = [
+         put(0x24, 2, Some(1)),
+         put(0x26, 8, None),
+         put(0x2E, 2, None),
+         put(0x30, 2, None),
+         put(0x32, 4, Some(0x0013_0013)),
+      ];
+      let layouts = layer_layouts(&puts, SLOT);
+      assert_eq!(layouts.len(), 1);
+      assert_eq!((layouts[0].source, layouts[0].fields), (0x20, 0x24));
    }
 
    #[test]
