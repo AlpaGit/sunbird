@@ -190,12 +190,14 @@ fn name_builder(ix: &Index<'_>, anchors: &[usize]) -> Found<MemberRow> {
    for row in func.flat_callers().iter() {
       let code = Code::new(ix, row.flat_steps());
       for built in (0..code.steps.len()).filter(|&at| callee(&code.steps[at]) == Some(builder)) {
-         let add = adds_name(ix.isa, &code, built).ok_or_else(|| {
-            format!(
-               "no row adds the member name built at {:#x}",
-               code.steps[built].at
-            )
-         })?;
+         let add = adds_name(ix.isa, &code, built)
+            .or_else(|| adds_kept_name(ix.isa, &code, built))
+            .ok_or_else(|| {
+               format!(
+                  "no row adds the member name built at {:#x}",
+                  code.steps[built].at
+               )
+            })?;
          // arm64 hooks the adds at their entries.
          if let Some(target) = callee(&code.steps[add]) {
             super::entry_hookable(ix, target)?;
@@ -296,6 +298,41 @@ fn adds_name(isa: Isa, code: &Code, built: usize) -> Option<usize> {
       (code.stack(at, base, offset) == Some(slot)).then_some((at, reg))
    })?;
    let (copied, field) = stored(loaded, reg)?;
+   (copied + 1..end.min(copied + CALL_REACH))
+      .find(|&at| callee(&code.steps[at]).is_some())
+      .filter(|&at| {
+         matches!(code.regs[at][usize::from(second)], Val::Stack(start) if (0..0x40).contains(&(field - start)))
+      })
+}
+
+/// [`adds_name`] where macOS 2.0.100825 keeps the node in a callee-saved
+/// register instead of spilling it, and copies it from there into the parts.
+fn adds_kept_name(isa: Isa, code: &Code, built: usize) -> Option<usize> {
+   if isa != Isa::Aarch64 {
+      return None;
+   }
+   let second = isa.arg(1)?;
+   let end = code.steps.len();
+   let (moved, kept) = (built + 1..end.min(built + NEAR)).find_map(|at| {
+      match code.steps[at].op {
+         Op::Move { dst, src } if src == isa.ret() && (19..=28).contains(&dst) => Some((at, dst)),
+         _ => None,
+      }
+   })?;
+   let mut field = None;
+   for at in moved + 1..end.min(moved + CHILD_REACH) {
+      if let Some((value, base, offset)) = store(&code.steps[at])
+         && value == kept
+         && let Some(slot) = code.stack(at, base, offset)
+      {
+         field = Some((at, slot));
+         break;
+      }
+      if code.steps[at].writes & 1 << kept != 0 {
+         return None;
+      }
+   }
+   let (copied, field) = field?;
    (copied + 1..end.min(copied + CALL_REACH))
       .find(|&at| callee(&code.steps[at]).is_some())
       .filter(|&at| {
