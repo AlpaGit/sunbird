@@ -1418,7 +1418,9 @@ pub const LOCATORS: &[Locator] = &[
             channel::HandleGate::Call { covered, site } => {
                format!("covered {} (call {site:#x})", hookable(ix, covered)?)
             },
-            channel::HandleGate::Field(patch) => format!("covered flag load {:#x}", patch.site),
+            channel::HandleGate::Field(patch) => {
+               format!("covered flag {:#x} -> {:x?}", patch.site, &patch.patched[..patch.len])
+            },
          };
          Ok(format!(
             "width {}, column {} (call {:#x}), publish {}, {gate}, rail {:#x}",
