@@ -16,6 +16,7 @@ use crate::{
       Isa,
       Native,
       Op,
+      Reg,
       Step,
       Value,
    },
@@ -67,8 +68,11 @@ pub struct ComposerInput {
 }
 
 /// The caret observes both focus within the editor and window activation.
-/// Before logging the pair it reads the activation cell inline on Linux x64.
-/// Windows and arm64 go through the active-window test and its tracked getter.
+/// Before logging the pair it reads the activation cell inline or goes
+/// through the active-window test and its tracked getter. The observer gets
+/// the Window either through its boxed closure (Linux, and macOS from build
+/// 100825) or directly as its second argument, and the App either as its
+/// fourth argument or behind the Context in its third (Windows 100825).
 fn active_window(ix: &Index<'_>) -> Found<usize> {
    let log = b"caret focus state changed";
    let f = ix.literal(log).one("rich-text caret focus change")?;
@@ -80,7 +84,8 @@ fn active_window(ix: &Index<'_>) -> Found<usize> {
       if ix.image.read(target, log.len()) == Some(log))
       })
       .ok_or("caret focus log")?;
-   let window = parameter(ix, 0).field(0, 8).field(0, 8);
+   let windows = [parameter(ix, 0).field(0, 8).field(0, 8), parameter(ix, 1)];
+   let apps = [parameter(ix, 3), parameter(ix, 2).field(0, 8)];
    let mut offsets = Vec::new();
    let mut checks = Vec::new();
    let cell = |step: &crate::index::Step, regs: &Trace, window: &Expr| {
@@ -101,10 +106,12 @@ fn active_window(ix: &Index<'_>) -> Found<usize> {
          .flatten()
    };
    trace(ix, &steps[..before], |step, regs| {
-      offsets.extend(cell(step, regs, &window));
+      for window in &windows {
+         offsets.extend(cell(step, regs, window));
+      }
       if let Op::Call(target) = step.op
-         && argument(ix, regs, 0) == window
-         && argument(ix, regs, 1) == parameter(ix, 3)
+         && windows.contains(&argument(ix, regs, 0))
+         && apps.contains(&argument(ix, regs, 1))
       {
          checks.push(target);
       }
@@ -216,8 +223,8 @@ fn mention(ix: &Index<'_>) -> Found<(usize, usize, usize)> {
 
 /// The editable branch clones the editor from the saved pane argument, then
 /// reads that clone as a `RichTextState` entity. The mode switch above it can
-/// be an indirect jump table. Linux x64 spills the saved pane to the stack in
-/// one switch arm and reloads it right before the editor's address.
+/// be an indirect jump table. x86 builds spill the saved pane to a frame slot
+/// past that switch and reload it just before taking the editor's address.
 fn draws_editor(ix: &Index<'_>, render: &Func<'_>, editor: usize) -> bool {
    let (Some(pane), Some(slot)) = (ix.isa.slot_arg(0), ix.isa.slot()) else {
       return false;
@@ -226,31 +233,39 @@ fn draws_editor(ix: &Index<'_>, render: &Func<'_>, editor: usize) -> bool {
       return false;
    };
    let body = steps(ix, render);
-   let mut kept = Vec::new();
+   let mut saved = Vec::new();
+   let mut homes = Vec::new();
    trace(ix, &body[..body.len().min(95)], |step, regs| {
       if let Op::Move { dst, src } = step.op
          && regs.get(src) == Expr::Arg(pane)
          && ix.isa.caller_saved() & (1 << dst) == 0
       {
-         kept.push(dst);
+         saved.push(Expr::Arg(dst).offset(offset));
+         homes.push(dst);
       }
    });
-   let spills = body.iter().filter_map(|step| {
-      match step.op {
-         Op::Store {
-            value: Value::Reg(reg),
-            base,
-            offset: at,
-            size: 8,
-         } if base == ix.isa.sp() && kept.contains(&reg) => Some(Expr::Stack(at).field(0, 8)),
-         _ => None,
-      }
-   });
-   let saved = kept
+   let frame = |base: Reg| {
+      base == ix.isa.sp()
+         || match ix.isa {
+            Isa::Aarch64 => base == 29,
+            Isa::Thumb2 => false,
+            #[cfg(desktop_locators)]
+            Isa::X86_64 { .. } => base == 5,
+         }
+   };
+   let slots = body
       .iter()
-      .map(|&reg| Expr::Arg(reg))
-      .chain(spills)
-      .map(|base| base.offset(offset))
+      .filter_map(|step| {
+         match step.op {
+            Op::Store {
+               base,
+               offset,
+               size: 8,
+               value: Value::Reg(reg),
+            } if homes.contains(&reg) && frame(base) => Some((base, offset)),
+            _ => None,
+         }
+      })
       .collect::<Vec<_>>();
    body.iter().enumerate().any(|(at, step)| {
       if !matches!(step.op, Op::Offset { offset: n, .. } if n == offset)
@@ -258,16 +273,38 @@ fn draws_editor(ix: &Index<'_>, render: &Func<'_>, editor: usize) -> bool {
       {
          return false;
       }
+      let reloaded = match step.op {
+         Op::Offset { base: pane, .. } => {
+            body[at.saturating_sub(3)..at]
+               .iter()
+               .rev()
+               .find(|s| s.writes & (1 << pane) != 0)
+               .and_then(|s| {
+                  match s.op {
+                     Op::Load {
+                        reg,
+                        base,
+                        offset: slot,
+                        size: 8,
+                     } if reg == pane && slots.contains(&(base, slot)) => {
+                        Some(Expr::Arg(pane).offset(offset))
+                     },
+                     _ => None,
+                  }
+               })
+         },
+         _ => None,
+      };
       let mut clone = None;
       let mut read = None;
-      let window = &body[at.saturating_sub(1)..body.len().min(at + 20)];
-      trace(ix, window, |s, regs| {
+      trace(ix, &body[at..body.len().min(at + 20)], |s, regs| {
          if let Op::Call(target) = s.op {
             if let Some(out) = clone.take()
                && argument(ix, regs, 0) == out
             {
                read = Some(target);
-            } else if saved.contains(&regs.get(pane)) {
+            } else if saved.contains(&regs.get(pane)) || reloaded.as_ref() == Some(&regs.get(pane))
+            {
                clone = Some(regs.get(slot));
             }
          }
