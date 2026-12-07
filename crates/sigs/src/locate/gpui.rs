@@ -347,14 +347,28 @@ pub fn gpui(ix: &Index<'_>) -> Found<Gpui> {
       .ok_or("Button::on_click not found before ActionRow")?;
    // The logs row goes into `div_child_div`, other rows into
    // `into_any_element`, so the callee most `ActionRow` calls lead into wins.
+   // macOS 2.0.100825 reaches the row through outlined stubs, and the
+   // conversion through a stub ending in its `b` island, so islands count as
+   // the function they jump to.
+   let island = |callee: usize| {
+      if ix.isa == Isa::Aarch64
+         && let Ok(func) = ix.func(callee)
+         && let [step] = func.steps()[..]
+         && let Op::Jump(tail) = step.op
+      {
+         tail
+      } else {
+         callee
+      }
+   };
    let mut next = HashMap::<usize, usize>::new();
-   for site in ix.call_sites(action_row) {
+   for site in ix.func(action_row)?.flat_call_sites() {
       let follows = ix.function(site).and_then(|func| {
          func
             .calls_at()
             .into_iter()
             .find(|&(at, _)| at > site)
-            .map(|(_, callee)| callee)
+            .map(|(_, callee)| island(callee))
       });
       if let Some(callee) = follows {
          *next.entry(callee).or_default() += 1;
