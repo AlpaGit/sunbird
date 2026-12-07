@@ -880,46 +880,181 @@ pub fn settings_page_changed(ix: &Index<'_>, page_offset: usize) -> Found<usize>
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct OptimisticDelete {
    /// The one other caller of callees only the handler and it call.
-   pub sibling:     usize,
-   pub sibling_ids: DeleteIds,
+   pub sibling:           usize,
+   pub sibling_ids:       DeleteIds,
+   /// Whether only the dismissal of ephemeral messages runs the sibling, as
+   /// on 2498 and 2.0.100825, where deleting a message waits for the server.
+   pub sibling_ephemeral: bool,
    /// `Store::delete_message`, which the message menu runs, and its copies
    /// for other message maps, sorted.
-   pub deletes:     Vec<usize>,
-   pub deletes_ids: DeleteIds,
+   pub deletes:           Vec<usize>,
+   pub deletes_ids:       DeleteIds,
+   pub deletes_ephemeral: bool,
+}
+
+impl OptimisticDelete {
+   /// The deletes to hook and their ids, the platform's `preferred` role
+   /// first: the ones that take a message id and that more than the
+   /// dismissal of ephemeral messages runs.
+   #[must_use]
+   pub fn hooked(&self, sibling_first: bool) -> Option<(Vec<usize>, DeleteIds)> {
+      let sibling = (
+         vec![self.sibling],
+         self.sibling_ids,
+         self.sibling_ephemeral,
+      );
+      let deletes = (self.deletes.clone(), self.deletes_ids, self.deletes_ephemeral);
+      let roles = if sibling_first {
+         [sibling, deletes]
+      } else {
+         [deletes, sibling]
+      };
+      roles
+         .into_iter()
+         .find(|&(_, ids, ephemeral)| ids.takes_message() && !ephemeral)
+         .map(|(funcs, ids, _)| (funcs, ids))
+   }
+}
+
+/// Whether every caller of `func` is the dismissal of ephemeral messages,
+/// which loads its refusal for other messages.
+fn dismisses_ephemeral(ix: &Index<'_>, func: usize) -> bool {
+   const REFUSAL: &[u8] = b"not an ephemeral message";
+   let refuses = |caller: &Func<'_>| {
+      caller
+         .loads()
+         .into_iter()
+         .any(|target| ix.image.read(target, REFUSAL.len()) == Some(REFUSAL))
+   };
+   ix.func(func).is_ok_and(|func| {
+      let callers = func.callers();
+      !callers.is_empty() && callers.iter().all(refuses)
+   })
 }
 
 /// Where a delete takes the channel and message ids.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DeleteIds {
-   /// `(store, ids: &[&u64; 2], meta)`.
+   /// `(store, ids: &[&u64; 2], meta) -> bool`.
    Array,
-   /// `(store, keys, key_count, channel: &u64, message: &u64, meta)`, from
-   /// build 2383.
-   Args,
+   /// `&channel` and `&message` in integer arguments `channel` and `message`,
+   /// counted the x86-64 way: with `sret` the return slot comes first, on
+   /// arm64 too, where it arrives in `x8`. `(store, keys, key_count, &channel,
+   /// &message, meta) -> bool` from build 2383, and `(sret, store, keys,
+   /// key_count, _, _, &channel, &message, meta)` from 2.0.100825.
+   Args {
+      channel: u8,
+      message: u8,
+      sret:    bool,
+   },
+   /// No message id, as the delete of a channel's unsent messages takes.
+   NoMessage,
 }
 
-/// [`DeleteIds::Args`] when `func` uses its fourth argument, which the
-/// three-argument form never has.
+impl DeleteIds {
+   #[must_use]
+   pub const fn takes_message(self) -> bool {
+      !matches!(self, Self::NoMessage)
+   }
+}
+
+/// Whether `step` reads a register `holds` matches.
+fn reads(step: &Step, holds: &dyn Fn(Reg) -> bool) -> bool {
+   match step.op {
+      Op::Load { base, .. }
+      | Op::LoadIndexed { base, .. }
+      | Op::LoadPair { base, .. }
+      | Op::Offset { base, .. }
+      | Op::CmpMem { base, .. }
+      | Op::TestMem { base, .. }
+      | Op::Atomic { base, .. } => holds(base),
+      Op::Move { src, .. } => holds(src),
+      Op::Cmp { reg, .. } => holds(reg),
+      Op::Store { value, base, .. } => {
+         holds(base) || matches!(value, Value::Reg(reg) if holds(reg))
+      },
+      Op::StorePair {
+         values: [first, second],
+         base,
+         ..
+      } => holds(base) || holds(first) || holds(second),
+      _ => false,
+   }
+}
+
+/// [`DeleteIds`] from the integer arguments `func` reads. The last is the
+/// lock's metadata, the two before it the ids when it loads a word through
+/// both, and the three-argument form never reads a fourth.
 fn delete_ids(ix: &Index<'_>, func: &Func<'_>) -> DeleteIds {
-   let Some(channel) = ix.isa.arg(3) else {
-      return DeleteIds::Array;
+   const MOST: usize = 16;
+   let steps = super::framed_steps(func);
+   let mut read = [false; MOST];
+   let mut derefs = [false; MOST];
+   let deref = |step: &Step, holds: &dyn Fn(Reg) -> bool| {
+      matches!(step.op, Op::Load { base, offset: 0, size: 8, .. } if holds(base))
    };
-   let mut uses = false;
-   flow::follow(ix.isa, &func.steps(), channel, |step, holds| {
-      uses |= match step.op {
-         Op::Load { base, .. } | Op::Offset { base, .. } => holds(base),
-         Op::Move { src, .. } => holds(src),
-         Op::Store {
-            value: Value::Reg(value),
-            ..
-         } => holds(value),
-         _ => false,
+   for (arg, (read, derefs)) in read.iter_mut().zip(&mut derefs).enumerate() {
+      let Some(reg) = ix.isa.arg(arg) else {
+         break;
+      };
+      flow::follow(ix.isa, &steps, reg, |step, holds| {
+         *read |= reads(step, holds);
+         *derefs |= deref(step, holds);
+      });
+   }
+   flow::walk(ix.isa, &steps, |_, step, vals| {
+      let Op::Load {
+         base, offset, size, ..
+      } = step.op
+      else {
+         return;
+      };
+      let arg = match vals[usize::from(base)] {
+         Val::Stack(at) => super::stack_arg(ix, at + offset),
+         Val::Spilled { slot, bias: 0 } if offset == 0 && size == 8 => {
+            super::stack_arg(ix, slot).inspect(|&arg| {
+               if let Some(derefs) = derefs.get_mut(arg) {
+                  *derefs = true;
+               }
+            })
+         },
+         _ => None,
+      };
+      if let Some(read) = arg.and_then(|arg| read.get_mut(arg)) {
+         *read = true;
+      }
+   });
+   let Some(slot) = ix.isa.slot() else {
+      return DeleteIds::NoMessage;
+   };
+   let mut sret = false;
+   flow::follow(ix.isa, &steps, slot, |step, holds| {
+      sret |= if ix.isa == crate::index::Isa::Aarch64 {
+         reads(step, holds)
+      } else {
+         step.op == Op::Ret && holds(ix.isa.ret())
       };
    });
-   if uses {
-      DeleteIds::Args
-   } else {
-      DeleteIds::Array
+   let Some(meta) = read.iter().rposition(|&read| read) else {
+      return DeleteIds::NoMessage;
+   };
+   if meta < 3 && !sret {
+      return DeleteIds::Array;
+   }
+   let (Some(channel), Some(message)) = (meta.checked_sub(2), meta.checked_sub(1)) else {
+      return DeleteIds::NoMessage;
+   };
+   // arm64's slot in `x8` is no argument register, so it shifts the rest.
+   let shift = usize::from(sret && ix.isa == crate::index::Isa::Aarch64);
+   match (u8::try_from(channel + shift), u8::try_from(message + shift)) {
+      (Ok(channel_at), Ok(message_at)) if derefs[channel] && derefs[message] => {
+         DeleteIds::Args {
+            channel: channel_at,
+            message: message_at,
+            sret,
+         }
+      },
+      _ => DeleteIds::NoMessage,
    }
 }
 
@@ -998,6 +1133,15 @@ pub fn optimistic_delete<'ix>(ix: &'ix Index<'ix>, handler: Func<'ix>) -> Found<
    if found.is_empty() {
       found = found_in(&wider_siblings(handler.start, &parents, &siblings));
    }
+   if found.is_empty() {
+      // 100825 on macOS calls the removal straight from the handler, the
+      // store's delete and the channel's, so each finds the other beside it.
+      found = found_in(&paired_siblings(handler.start, &parents));
+      found.retain(|&(sibling, _)| {
+         ix.func(sibling)
+            .is_ok_and(|func| delete_ids(ix, &func).takes_message())
+      });
+   }
    let (sibling, deletes) = match found.as_slice() {
       [(sibling, deletes)] => (*sibling, deletes),
       _ => {
@@ -1008,6 +1152,20 @@ pub fn optimistic_delete<'ix>(ix: &'ix Index<'ix>, handler: Func<'ix>) -> Found<
       },
    };
    let delete = ix.func(one("optimistic delete", deletes)?)?;
+   let deletes = copies(ix, &delete)?;
+   Ok(OptimisticDelete {
+      sibling,
+      sibling_ids: delete_ids(ix, &ix.func(sibling)?),
+      sibling_ephemeral: dismisses_ephemeral(ix, sibling),
+      deletes_ids: delete_ids(ix, &delete),
+      deletes_ephemeral: deletes.iter().all(|&func| dismisses_ephemeral(ix, func)),
+      deletes,
+   })
+}
+
+/// `delete` and its copies, the callers of its rarest callee that make the
+/// same calls but one, sorted.
+fn copies(ix: &Index<'_>, delete: &Func<'_>) -> Found<Vec<usize>> {
    let calls = delete.calls();
    let anchor = calls
       .iter()
@@ -1031,12 +1189,7 @@ pub fn optimistic_delete<'ix>(ix: &'ix Index<'ix>, handler: Func<'ix>) -> Found<
       .collect::<Vec<_>>();
    deletes.sort_unstable();
    deletes.dedup();
-   Ok(OptimisticDelete {
-      sibling,
-      sibling_ids: delete_ids(ix, &ix.func(sibling)?),
-      deletes_ids: delete_ids(ix, &delete),
-      deletes,
-   })
+   Ok(deletes)
 }
 
 /// Callers of at least 3 of the handler's shared callees, past `siblings`.
@@ -1059,6 +1212,26 @@ fn wider_siblings(
       .collect::<Vec<_>>();
    wider.sort_unstable();
    wider
+}
+
+/// The two other callers of each of the handler's callees that only three
+/// functions call.
+fn paired_siblings(handler: usize, parents: &HashMap<usize, Funcs<'_>>) -> Vec<usize> {
+   let mut paired = parents
+      .values()
+      .filter(|callers| {
+         callers.len() == 3 && callers.iter().any(|func| func.start == handler)
+      })
+      .flat_map(|callers| {
+         callers
+            .iter()
+            .map(|func| func.start)
+            .filter(|&start| start != handler)
+      })
+      .collect::<Vec<_>>();
+   paired.sort_unstable();
+   paired.dedup();
+   paired
 }
 
 /// [`optimistic_delete`] from the gateway registry's `MESSAGE_DELETE` entry.

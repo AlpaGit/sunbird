@@ -1137,12 +1137,15 @@ pub const LOCATORS: &[Locator] = &[
       run:      |ix| {
          settings::optimistic_delete_of(ix).map(|found| {
             let deletes = found.deletes.iter().map(|func| format!("{func:#x}"));
+            let ephemeral = |dismisses| if dismisses { " ephemeral" } else { "" };
             format!(
-               "{} {:?} (sibling {:#x} {:?})",
+               "{} {:?}{} (sibling {:#x} {:?}{})",
                deletes.collect::<Vec<_>>().join(", "),
                found.deletes_ids,
+               ephemeral(found.deletes_ephemeral),
                found.sibling,
-               found.sibling_ids
+               found.sibling_ids,
+               ephemeral(found.sibling_ephemeral)
             )
          })
       },
@@ -2376,6 +2379,36 @@ pub fn entry_moved(image: &Image<'_>, func: usize) -> Found<usize> {
 /// Detours forward this many, as builds add arguments silently.
 #[must_use]
 pub fn stack_arity(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
+   let mut highest = None::<usize>;
+   crate::index::flow::walk(ix.isa, &framed_steps(func), |_, step, vals| {
+      if let Op::Load { base, offset, .. } = step.op
+         && let crate::index::flow::Val::Stack(at) = vals[usize::from(base)]
+      {
+         highest = highest.max(stack_arg(ix, at + offset));
+      }
+   });
+   highest.map(|arg| arg + 1)
+}
+
+/// `func`'s steps with every move of `sp` in `writeback`, as
+/// [`crate::index::flow::walk`] needs to place its stack slots.
+#[must_use]
+pub fn framed_steps(func: &Func<'_>) -> Vec<crate::index::Step> {
+   let mut steps = func.steps();
+   // An arm64 opening can move `sp` with a single pre-indexed `str`, which
+   // `Op` leaves out.
+   for step in &mut steps {
+      if let Native::Arm64(Insn::Writeback { rn, imm, .. }) = step.native {
+         step.writeback = Some((rn, imm));
+      }
+   }
+   steps
+}
+
+/// The integer argument a function finds at entry `sp` plus `at`, past those
+/// in registers, when `at` is one of its first 32 stack arguments.
+#[must_use]
+pub fn stack_arg(ix: &Index<'_>, at: isize) -> Option<usize> {
    const MOST: isize = 32;
    let regs = (0..16).take_while(|&n| ix.isa.arg(n).is_some()).count();
    // Win64 callers reserve 32 bytes of home space under the stack arguments.
@@ -2387,26 +2420,11 @@ pub fn stack_arity(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
       crate::index::Isa::Aarch64 | crate::index::Isa::Thumb2 => 0,
    };
    let width = isize::try_from(ix.image.pointer_width).ok()?;
-   let mut steps = func.steps();
-   // An arm64 opening can move `sp` with a single pre-indexed `str`, which
-   // `Op` leaves out.
-   for step in &mut steps {
-      if let Native::Arm64(Insn::Writeback { rn, imm, .. }) = step.native {
-         step.writeback = Some((rn, imm));
-      }
+   let slot = at - first;
+   if slot % width != 0 || slot >= MOST * width {
+      return None;
    }
-   let mut highest = None::<isize>;
-   crate::index::flow::walk(ix.isa, &steps, |_, step, vals| {
-      if let Op::Load { base, offset, .. } = step.op
-         && let crate::index::flow::Val::Stack(at) = vals[usize::from(base)]
-      {
-         let slot = at + offset - first;
-         if slot >= 0 && slot % width == 0 && slot < MOST * width {
-            highest = highest.max(Some(slot / width));
-         }
-      }
-   });
-   Some(regs + 1 + usize::try_from(highest?).ok()?)
+   Some(regs + usize::try_from(slot / width).ok()?)
 }
 
 /// Whether sunhook can hook `func`'s entry. On arm64 it jumps back from the
