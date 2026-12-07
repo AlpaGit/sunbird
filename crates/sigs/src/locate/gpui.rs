@@ -1977,6 +1977,12 @@ fn reg_guard(ix: &Index<'_>, step: &Step, regs: &Trace) -> Option<(Expr, u64, us
          nonzero: false,
          target,
       }) => Some((regs.get(rt), 0, target)),
+      // `cbnz` on a loaded `bool`, which x86 tests as `cmp byte, 1; je`.
+      Native::Arm64(Insn::Cbz {
+         rt,
+         nonzero: true,
+         target,
+      }) if matches!(regs.get(rt), Expr::Field(_, _, 1)) => Some((regs.get(rt), 1, target)),
       Native::X86(iced_x86::Mnemonic::Je) | Native::Arm64(Insn::BCond { cond: 0, .. }) => {
          let (left, Expr::Imm(value)) = regs.cmp.clone()? else {
             return None;
