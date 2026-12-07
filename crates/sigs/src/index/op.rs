@@ -808,6 +808,9 @@ fn aarch64(code: &[u8], pc: usize, steps: &mut Vec<Step>) {
                },
             }
          },
+         // `ldr xzr, [sp]`, a stack probe after macOS's outlined `sub sp, sp,
+         // #0x1000`, loads into the zero register and leaves `sp` alone.
+         Insn::Load { rt: 31, .. } => Op::Other,
          Insn::Load {
             rt,
             rn,
