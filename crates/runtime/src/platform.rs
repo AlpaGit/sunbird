@@ -889,6 +889,11 @@ pub trait Platform: Sync {
    /// frame callback instead of waiting for a timer.
    fn present_again(&self, _pace_with_display: bool) {}
 
+   /// What `native::backdrop` answers or a plugin's native consent may have
+   /// changed, so a theme counting on a background shader can show opaque
+   /// while none draws. Runs off Discord's UI and render threads.
+   fn backdrop_changed(&self) {}
+
    /// Shows a picker of `options`, or with `message` a dialog, and waits for
    /// the index picked, `None` when dismissed. Blocks, so call it off
    /// Discord's UI threads.

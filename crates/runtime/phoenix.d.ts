@@ -1164,10 +1164,11 @@ declare namespace Phoenix {
   /// A library exports `int sunbird_native_init(const SunbirdApi *api)` (0 on success) and may
   /// export `void sunbird_native_unload(void)`. `api` is `Api` in `crates/runtime/src/native.rs`
   /// (version 1): `u32 version`, `usize context`, then `log`, `hook`, `unhook`, `query`,
-  /// `observe_draw`, `redraw`, `index`, `cached`, `cache`, `keep_frames` and `present_again`,
-  /// each taking `context` first. Hooks go through Sunbird's ShadowHook, so they don't collide
-  /// with Sunbird's own, and come off when the plugin unloads. The library stays mapped after
-  /// that, and a reload calls `init` again.
+  /// `observe_draw`, `redraw`, `index`, `cached`, `cache`, `keep_frames`, `present_again` and
+  /// `backdrop` (ask `query("backdrop")` before reading it), each taking `context` first. Hooks
+  /// go through Sunbird's ShadowHook, so they don't collide with Sunbird's own, and come off
+  /// when the plugin unloads or reloads, after `unload`. The library stays mapped after that,
+  /// and a reload calls `init` again.
   /// A library may also export `int sunbird_native_early(const SunbirdApi *api)`: from the next
   /// start on, while its plugin stays on, it runs from Sunbird's constructor before Discord's own
   /// code, and the first `load` of such a library asks the user to restart.
