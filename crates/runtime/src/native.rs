@@ -209,9 +209,35 @@ static ANIMATING: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Accepted {
    /// Hashes of the libraries it may load.
+   #[serde(default)]
    libraries: BTreeSet<String>,
    /// Hashes of the libraries it loaded while on, which [`load_early`] starts.
+   #[serde(default)]
    running:   BTreeSet<String>,
+}
+
+/// One plugin's entry in `native.json`, as this build writes it or as builds
+/// before per-library consent did: the hashes of the libraries it loaded
+/// while on, accepted with the plugin.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Stored {
+   PerPlugin(BTreeSet<String>),
+   PerLibrary(Accepted),
+}
+
+impl From<Stored> for Accepted {
+   fn from(stored: Stored) -> Self {
+      match stored {
+         Stored::PerPlugin(running) => {
+            Self {
+               libraries: running.clone(),
+               running,
+            }
+         },
+         Stored::PerLibrary(accepted) => accepted,
+      }
+   }
 }
 
 /// Each plugin whose native code the user accepted.
@@ -240,8 +266,24 @@ fn consent_path() -> Option<PathBuf> {
 fn accepted() -> Consent {
    consent_path()
       .and_then(|path| std::fs::read(path).ok())
-      .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-      .unwrap_or_default()
+      .map_or_else(Consent::default, |bytes| read_consent(&bytes))
+}
+
+/// `native.json`'s consent, in either format, so an older file still counts
+/// what the user accepted and isn't asked about again on every start.
+fn read_consent(bytes: &[u8]) -> Consent {
+   match serde_json::from_slice::<BTreeMap<String, Stored>>(bytes) {
+      Ok(stored) => {
+         stored
+            .into_iter()
+            .map(|(plugin, stored)| (plugin, stored.into()))
+            .collect()
+      },
+      Err(err) => {
+         log::error!("native.json: {err}");
+         Consent::default()
+      },
+   }
 }
 
 fn store(consent: &Consent) {
@@ -1295,4 +1337,29 @@ pub fn add_api<'js>(ctx: &Ctx<'js>, plugin: &str, native: &Object<'js>) -> rquic
       )?,
    )?;
    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+   use super::read_consent;
+
+   #[test]
+   fn reads_consent_from_before_per_library_consent() {
+      let hash = "a".repeat(64);
+      let consent = read_consent(format!(r#"{{"shader-background": ["{hash}"]}}"#).as_bytes());
+      let plugin = &consent["shader-background"];
+      assert!(plugin.libraries.contains(&hash));
+      assert!(plugin.running.contains(&hash));
+   }
+
+   #[test]
+   fn reads_consent_per_library() {
+      let hash = "b".repeat(64);
+      let consent = read_consent(
+         format!(r#"{{"p": {{"libraries": ["{hash}"], "running": []}}, "q": {{}}}}"#).as_bytes(),
+      );
+      assert!(consent["p"].libraries.contains(&hash));
+      assert!(consent["p"].running.is_empty());
+      assert!(consent["q"].libraries.is_empty());
+   }
 }
