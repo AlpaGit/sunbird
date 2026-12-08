@@ -6,6 +6,7 @@
 
 mod accessories;
 mod avatar_viewer;
+mod backdrop;
 mod badges;
 mod cache;
 mod call_buttons;
@@ -1263,6 +1264,11 @@ impl Platform for Desktop {
 
    fn plugins_changed(&self) {
       looks::follow_theme_plugins();
+      backdrop::check_soon();
+   }
+
+   fn backdrop_changed(&self) {
+      backdrop::changed();
    }
 
    fn refresh(&self) {

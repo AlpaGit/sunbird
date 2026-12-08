@@ -49,6 +49,7 @@ use phoenix_themes::{
    load_config,
    read_contained_theme,
    save_config,
+   spec::LOWEST_BACKGROUND,
    valid_theme_file,
 };
 use serde::Serialize;
@@ -184,15 +185,22 @@ impl AlignedBuf {
 /// Pre-resolved dark and light palettes so the UI-thread detours never parse
 /// CSS or expand `var()` chains under the state lock.
 struct CachedSpec {
-   dark:  ResolvedPalette,
-   light: ResolvedPalette,
+   dark:   ResolvedPalette,
+   light:  ResolvedPalette,
+   /// Whether the theme has a `@shader background` to show through its
+   /// surfaces.
+   shader: bool,
 }
 
 impl CachedSpec {
    fn from_spec(spec: &ThemeSpec) -> Option<Self> {
       let dark = spec.resolve(ThemeMode::Dark);
       let light = spec.resolve(ThemeMode::Light);
-      (dark.is_active() || light.is_active()).then_some(Self { dark, light })
+      (dark.is_active() || light.is_active()).then_some(Self {
+         dark,
+         light,
+         shader: spec.has_shader,
+      })
    }
 
    const fn for_mode(&self, base_mode: ThemeMode) -> &ResolvedPalette {
@@ -1145,6 +1153,26 @@ fn request_apply() {
       PENDING_APPLY.store(true, Ordering::Release);
       crate::modal::force_redraw();
    }
+   crate::backdrop::check_soon();
+}
+
+/// Whether the theme showing has a `@shader background`.
+pub fn background_shader() -> bool {
+   STATE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .active_spec
+      .as_ref()
+      .is_some_and(|spec| spec.shader)
+}
+
+/// Applies the theme showing again when it has a background shader, after
+/// whether one draws changed.
+pub fn backdrop_changed() {
+   if background_shader() && HOOKS.get().is_some() {
+      PENDING_APPLY.store(true, Ordering::Release);
+      crate::modal::force_redraw();
+   }
 }
 
 /// Drains any pending off-thread theme change on the GPUI UI thread with live
@@ -1584,7 +1612,17 @@ fn build_active_colors(
    let Some(spec) = spec else {
       return (table, base.base_mode, 0, None);
    };
-   let resolved = spec.for_mode(base.base_mode);
+   let mut resolved = spec.for_mode(base.base_mode);
+   // Its surfaces are translucent for the shader under them, and with none
+   // drawing the window behind Discord would show through instead.
+   let opaque;
+   if spec.shader && !crate::backdrop::drawn() {
+      let lowest = lookup_token_mut(hooks.get_mut, &mut table, LOWEST_BACKGROUND)
+         // SAFETY: `lookup_token_mut` verified `ptr` is 4-aligned and inside `table`.
+         .map_or(Color::rgb(0, 0, 0), |ptr| Color::from_rgba_u32(unsafe { ptr.read() }));
+      opaque = resolved.opaque(lowest);
+      resolved = &opaque;
+   }
    let mut hits = 0usize;
    for (name, color) in &resolved.tokens {
       if let Some(ptr) = lookup_token_mut(hooks.get_mut, &mut table, name) {
