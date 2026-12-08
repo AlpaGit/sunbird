@@ -914,6 +914,9 @@ impl Host {
       if let Lifecycle::Running { session, .. } = old {
          session.close();
       }
+      // The new session loads its native libraries again, whose `init` runs
+      // on the same image and expects the old hooks gone.
+      crate::native::unload(name);
       self.restart(&plugin, token);
    }
 
@@ -1062,6 +1065,7 @@ impl Plugin {
          if let Lifecycle::Running { session, .. } = old {
             session.close();
          }
+         crate::native::unload(name);
          return;
       };
       log::error!("[{name}] trapped, restarting in {wait:?}: {err:#}");
@@ -1071,6 +1075,7 @@ impl Plugin {
       if let Lifecycle::Running { session, .. } = old {
          session.close();
       }
+      crate::native::unload(name);
       let (Some(exec), Some(host)) = (session::exec(), host()) else {
          return;
       };

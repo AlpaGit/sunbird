@@ -8,7 +8,8 @@
 //! A library exports `sunbird_native_init(*const Api) -> i32` (0 on success),
 //! optionally `sunbird_native_unload()`, and the functions `call` names as
 //! [`Call`]. Libraries stay mapped once loaded (a thread may still run their
-//! code), so a reload calls `init` again on the same image.
+//! code), so a reload calls `init` again on the same image, after
+//! `sunbird_native_unload` ran and every hook came off.
 //!
 //! A library that also exports `sunbird_native_early(*const Api) -> i32` gets
 //! it from the loader's constructor on later starts, before Discord's own code
@@ -1041,13 +1042,32 @@ pub(crate) fn load(owner: &str, url: &str, sha256: &str) -> Result<usize, String
    // SAFETY: `handle` is live, and the export has the documented signature.
    let init = unsafe { symbol::<Init>(handle, "sunbird_native_init") }
       .ok_or("the library exports no sunbird_native_init")?;
+   // `init` runs again on the same image, which forgets what an earlier
+   // `init` hooked, so an earlier load still live (a reload that skipped
+   // `unload`) comes off first, or its hooks would refuse the new ones.
+   let earlier = LIBRARIES
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .iter()
+      .enumerate()
+      .filter(|(_, library)| {
+         library.owner == owner && library.sha256 == sha256 && library.live && !library.awaiting
+      })
+      .map(|(id, _)| id)
+      .collect::<Vec<_>>();
+   for id in earlier {
+      log::warn!("[{owner}] native library loaded again while live, unloading it first");
+      retire(id, true);
+   }
    // The entry `load_early` made keeps the hooks its early setup added.
    let early = LIBRARIES
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .iter_mut()
       .enumerate()
-      .find(|(_, library)| library.owner == owner && library.sha256 == sha256 && library.live)
+      .find(|(_, library)| {
+         library.owner == owner && library.sha256 == sha256 && library.live && library.awaiting
+      })
       .map(|(id, library)| {
          library.awaiting = false;
          id
