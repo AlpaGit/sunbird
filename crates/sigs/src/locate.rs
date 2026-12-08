@@ -1652,6 +1652,18 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "GPUI next frame",
+      families: DESKTOP,
+      run:      |ix| {
+         if redraw_desktop(ix) {
+            gpui::next_frame(ix).map(|found| format!("{found:x?}"))
+         } else {
+            Ok("unsupported desktop target".to_owned())
+         }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "GPUI app borrow",
       families: DESKTOP,
       run:      |ix| {

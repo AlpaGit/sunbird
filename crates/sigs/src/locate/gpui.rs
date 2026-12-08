@@ -1008,6 +1008,49 @@ pub struct KeystrokeDispatch {
    pub key_down:   KeyDown,
 }
 
+/// The mouse variants of `PlatformInput`, as the dispatcher reads them.
+///
+/// `PlatformInput` keeps its tag in the first `u32` (a key-down is 7), so a
+/// variant's fields sit at the same offsets on every 64-bit target. Measured
+/// on build 2498 (0.1.0.2498) from `Window::dispatch_event`, which copies each
+/// variant's position into the window's mouse position.
+#[derive(Clone, Copy, Debug)]
+pub struct PointerInput {
+   /// `MouseDown` and `MouseUp`: `position` then the `MouseButton` byte.
+   pub down:            u32,
+   pub up:              u32,
+   pub press_position:  usize,
+   pub button:          usize,
+   /// `MouseMove`: `position`.
+   pub moved:           u32,
+   pub move_position:   usize,
+   /// `Scroll`: `delta: ScrollDelta` (a `u32` tag, 0 for pixels, then `x` and
+   /// `y`), `position`, the five modifier bytes, `source` and `touch_phase`.
+   pub scroll:          u32,
+   pub delta:           usize,
+   pub scroll_position: usize,
+   pub source:          usize,
+   pub touch_phase:     usize,
+   /// `MouseButton::Middle`, past the two `Navigate` niches, `Left` and
+   /// `Right`.
+   pub middle:          u8,
+}
+
+pub const POINTER_INPUT: PointerInput = PointerInput {
+   down:            10,
+   up:              11,
+   press_position:  0x08,
+   button:          0x18,
+   moved:           13,
+   move_position:   0x04,
+   scroll:          15,
+   delta:           0x04,
+   scroll_position: 0x10,
+   source:          0x1D,
+   touch_phase:     0x1E,
+   middle:          4,
+};
+
 pub fn keystroke_dispatch(ix: &Index<'_>) -> Found<KeystrokeDispatch> {
    let (dispatch, drop_event) = match (ix.isa, ix.image.format) {
       (Isa::X86_64 { win64: true }, Format::Pe) => windows_keystroke_dispatch(ix),
@@ -1278,13 +1321,47 @@ pub fn view_notify(ix: &Index<'_>) -> Found<ViewNotify> {
    let calls = frame.calls();
    let (current_view, entity_stack_ptr, entity_stack_len) = current_view_in(ix, &calls)?;
    let composer_window = composer_window(ix, current_view)?;
+   let (_, _, notify) = scheduled_notify(ix, calls)?;
+   Ok(ViewNotify {
+      notify,
+      entity_stack_ptr,
+      entity_stack_len,
+      composer_window,
+   })
+}
+
+/// `Window::on_next_frame` as `request_animation_frame` calls it, with the
+/// closure it queues. GPUI runs queued closures before it draws the frame,
+/// with the window and app it hands input to.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct NextFrame {
+   /// `fn(&Window, generation: u32, idx: u32)`: queues a closure that
+   /// notifies the entity, and wakes the window for another frame.
+   pub schedule:  usize,
+   /// The closure's `call_once(*mut {generation, idx, _}, &mut Window, &mut
+   /// App)`, which calls `App::notify` with the captured entity.
+   pub call_once: usize,
+}
+
+pub fn next_frame(ix: &Index<'_>) -> Found<NextFrame> {
+   let frame = ix.func(super::modal::animation_frame(ix)?)?;
+   let (schedule, call_once, _) = scheduled_notify(ix, frame.calls())?;
+   Ok(NextFrame {
+      schedule,
+      call_once,
+   })
+}
+
+/// The next-frame scheduler among `calls`, its closure's `call_once`, and the
+/// `App::notify` that calls.
+fn scheduled_notify(ix: &Index<'_>, calls: Vec<usize>) -> Found<(usize, usize, usize)> {
    let scheduler = unique(
       calls
          .into_iter()
          .filter(|&callee| super::modal::notifies(ix, callee)),
       "next-frame notification scheduler",
    )?;
-   let notify = unique(
+   let (call_once, notify) = unique(
       ix.func(scheduler)?.loads().into_iter().filter_map(|table| {
          // Rust's FnOnce vtable starts with drop, size, alignment and call_once.
          if ix.image.read_usize(table.checked_add(8)?)? != 12
@@ -1292,16 +1369,12 @@ pub fn view_notify(ix: &Index<'_>) -> Found<ViewNotify> {
          {
             return None;
          }
-         closure_notify(ix, ix.image.read_usize(table.checked_add(24)?)?)
+         let call_once = ix.image.read_usize(table.checked_add(24)?)?;
+         Some((call_once, closure_notify(ix, call_once)?))
       }),
       "next-frame FnOnce App::notify",
    )?;
-   Ok(ViewNotify {
-      notify,
-      entity_stack_ptr,
-      entity_stack_len,
-      composer_window,
-   })
+   Ok((scheduler, call_once, notify))
 }
 
 pub(super) fn current_view(ix: &Index<'_>) -> Found<usize> {

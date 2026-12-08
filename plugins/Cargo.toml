@@ -40,6 +40,7 @@ members  = [
   "member-count",
   "message-latency",
   "message-tags",
+  "middle-click-autoscroll",
   "more-quick-reactions",
   "native-titlebar",
   "new-guild-settings",

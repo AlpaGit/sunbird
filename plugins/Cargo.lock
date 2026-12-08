@@ -396,6 +396,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "middle-click-autoscroll"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "more-quick-reactions"
 version = "0.1.0"
 dependencies = [
