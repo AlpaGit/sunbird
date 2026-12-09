@@ -892,6 +892,17 @@ fn aarch64(code: &[u8], pc: usize, steps: &mut Vec<Step>) {
                value: imm as u64,
             }
          },
+         // The value compared with, as wide as the register.
+         Insn::CmnImm { rn, imm, wide } => {
+            Op::Cmp {
+               reg:   rn,
+               value: if wide {
+                  (imm as u64).wrapping_neg()
+               } else {
+                  u64::from((imm as u32).wrapping_neg())
+               },
+            }
+         },
          Insn::Bl { target } => Op::Call(target),
          Insn::B { target } => Op::Jump(target),
          Insn::BCond { target, .. } | Insn::Cbz { target, .. } | Insn::Tbz { target, .. } => {

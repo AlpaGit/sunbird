@@ -523,14 +523,8 @@ fn weak_offset(ix: &Index<'_>, entity_downgrade: usize) -> Option<usize> {
          .take(CHECK)
          .take_while(|next| next.writes & 1 << reg == 0)
          .any(|next| {
-            match (next.op, next.native) {
-               (Op::Cmp { reg: tested, value }, _) => tested == reg && value == u64::MAX,
-               // `cmn x, #1`, which has no `Op` of its own.
-               (_, Native::Arm64(Insn::Other(word))) => {
-                  word & 0xFFFF_FC1F == 0xB100_041F && (word >> 5) & 31 == u32::from(reg)
-               },
-               _ => false,
-            }
+            // arm64 tests with `cmn x, #1`, a compare with `u64::MAX` too.
+            matches!(next.op, Op::Cmp { reg: tested, value } if tested == reg && value == u64::MAX)
          });
       let weak = usize::try_from(offset).ok()?;
       (base == entity && checked && weak + 8 <= layout::ENTITY).then_some(weak)

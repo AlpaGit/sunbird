@@ -37,6 +37,12 @@ pub enum Insn {
       imm:  usize,
       wide: bool,
    },
+   /// `cmn rn, #imm`, `adds xzr/wzr, rn, #imm`: a compare with `-imm`.
+   CmnImm {
+      rn:   Reg,
+      imm:  usize,
+      wide: bool,
+   },
    /// `cmp rn, rm`, `subs xzr/wzr, rn, rm` with no shift.
    CmpReg {
       rn:   Reg,
@@ -228,6 +234,16 @@ pub fn decode(word: u32, pc: usize) -> Insn {
          let shift = (word >> 22) & 1;
          let imm = ((word >> 10) & 0xFFF) as usize;
          Insn::CmpImm {
+            rn,
+            imm: imm << (12 * shift),
+            wide,
+         }
+      },
+      // adds (immediate) to the zero register: cmn.
+      _ if word & 0x7F80_0000 == 0x3100_0000 && rd == 31 => {
+         let shift = (word >> 22) & 1;
+         let imm = ((word >> 10) & 0xFFF) as usize;
+         Insn::CmnImm {
             rn,
             imm: imm << (12 * shift),
             wide,
@@ -458,6 +474,7 @@ fn format_insn(word: u32, pc: usize) -> String {
       Insn::Adr { rd, target } => format!("adr {}, {target:#x}", x(rd, true)),
       Insn::AddImm { rd, rn, imm } => format!("add {}, {}, #{imm:#x}", sp(rd), sp(rn)),
       Insn::CmpImm { rn, imm, wide } => format!("cmp {}, #{imm:#x}", x(rn, wide)),
+      Insn::CmnImm { rn, imm, wide } => format!("cmn {}, #{imm:#x}", x(rn, wide)),
       Insn::CmpReg { rn, rm, wide } => format!("cmp {}, {}", x(rn, wide), x(rm, wide)),
       Insn::Load {
          rt,
@@ -1094,6 +1111,16 @@ mod tests {
       assert_eq!(decode(0xD65F_03C0, 0), Insn::Ret);
       assert_eq!(decode(0x7100_081F, 0), Insn::CmpImm {
          rn:   0,
+         imm:  2,
+         wide: false,
+      });
+      assert_eq!(decode(0xB100_041F, 0), Insn::CmnImm {
+         rn:   0,
+         imm:  1,
+         wide: true,
+      });
+      assert_eq!(decode(0x3100_091F, 0), Insn::CmnImm {
+         rn:   8,
          imm:  2,
          wide: false,
       });
