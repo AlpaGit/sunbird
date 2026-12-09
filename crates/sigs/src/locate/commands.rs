@@ -372,10 +372,26 @@ pub fn builtin_code(ix: &Index<'_>, table: &BuiltinTable) -> Found<BuiltinCode> 
    })
 }
 
-/// `getBuiltInCommands`, the listing that loads the table.
+/// `getBuiltInCommands`, the loader of the table whose last call is `collect`,
+/// which converts entries through `builtin_commands.rs`. 2498's listing carries
+/// no `getBuiltInCommands` name.
 fn listing<'ix>(ix: &'ix Index<'_>, table: &BuiltinTable) -> Found<Func<'ix>> {
-   ix.literal(b"getBuiltInCommands")
-      .and(&ix.loaders(table.table..table.table + 1))
+   let converts = ix
+      .source("state-core/src/builtin_commands.rs")
+      .iter()
+      .map(|func| func.start)
+      .collect::<Vec<_>>();
+   let loaders = ix.loaders(table.table..table.table + 1);
+   let starts = loaders.iter().map(|func| func.start).collect::<Vec<_>>();
+   loaders
+      .filter(|func| {
+         func.calls().last().is_some_and(|&collect| {
+            !starts.contains(&collect)
+               && ix
+                  .func(collect)
+                  .is_ok_and(|collect| collect.calls().iter().any(|call| converts.contains(call)))
+         })
+      })
       .one("getBuiltInCommands")
 }
 
@@ -1220,7 +1236,9 @@ pub fn builtin_sections(
          .count();
       let listed = steps
          .iter()
-         .filter(|step| step.op == Op::Call(listing.start))
+         .filter(|step| {
+            step.op == Op::Call(listing.start) || step.op == Op::Call(code.collect.func)
+         })
          .count();
       (loads, listed)
    };
@@ -1236,10 +1254,15 @@ pub fn builtin_sections(
          .iter()
          .any(|step| matches!(step.op, Op::Addr { target, .. } if target == *key))
    };
-   // Called once by a query that formats the label for it.
-   let typed = listing
-      .callers()
-      .filter(|func| !loads_key(func))
+   // Called once by a query that formats the label for it. 2498 inlines the
+   // listing into it, calling `collect` there.
+   let typed = ix
+      .funcs(
+         ix.call_sites(listing.start)
+            .into_iter()
+            .chain(ix.call_sites(code.collect.func)),
+      )
+      .filter(|func| func.start != listing.start && !loads_key(func))
       .filter(|func| {
          let callers = func.callers();
          let mut queries = callers.iter().collect::<Vec<_>>();
