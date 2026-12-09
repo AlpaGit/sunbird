@@ -9,7 +9,8 @@
 //! poll slots are swapped with [`Image::swap_words`].
 //!
 //! Captured session headers stay in memory only and `authorization` is never
-//! logged or persisted.
+//! logged or persisted. Plugin requests go out through the same transport
+//! ([`outgoing`]).
 
 use std::{
    borrow::Cow,
@@ -52,14 +53,12 @@ use phoenix_runtime::{
       watch_logged,
       watch_response,
    },
-   fetch::{
-      self,
-      Request,
-      Response,
-   },
+   fetch::Response,
 };
 use phoenix_sigs::locate::http;
 use serde::Deserialize;
+
+mod outgoing;
 
 use crate::{
    client_commands::{
@@ -193,24 +192,38 @@ struct RawBytes {
    data:   AtomicPtr<()>,
 }
 
+/// `http::header::map::Bucket<HeaderValue>`.
 #[repr(C)]
 struct RawHeaderBucket {
-   tag:   u64,
-   _pad0: [u64; 2],
-   value: RawBytes,
-   _sens: u64,
-   name:  RawBytes,
-   _pad1: u64,
+   /// `Option<Links>`, 0 for a name with one value.
+   tag:       u64,
+   links:     [u64; 2],
+   value:     RawBytes,
+   /// `HeaderValue::is_sensitive` in the low byte.
+   sensitive: u64,
+   /// `Custom(Bytes)`, or a null vtable with the `StandardHeader` index as its pointer.
+   name:      RawBytes,
+   /// The `u16` hash.
+   hash:      u64,
 }
 const _: () = assert!(size_of::<RawHeaderBucket>() == 0x68);
 
+/// `http::HeaderMap` in the field order Discord's build uses.
 #[repr(C)]
 struct RawHeaderMap {
-   _head:       [u64; 3],
+   /// `Danger`, 0 while green.
+   danger:      [u64; 3],
    entries_cap: usize,
    entries_ptr: *const RawHeaderBucket,
    entries_len: usize,
-   _tail:       [u64; 6],
+   extra_cap:   usize,
+   extra_ptr:   *const u8,
+   extra_len:   usize,
+   /// `Box<[Pos]>`, each a `u16` index then a `u16` hash.
+   indices_ptr: *const u32,
+   indices_len: usize,
+   /// The `u16` mask.
+   mask:        u64,
 }
 
 #[repr(C)]
@@ -392,21 +405,23 @@ unsafe extern "C" fn owned_bytes_clone(
    }
 }
 
+/// `size` bytes aligned to `align` from Discord's allocator.
+fn host_alloc(size: usize, align: usize) -> Option<*mut u8> {
+   INSTALLED
+      .get()
+      .and_then(|inst| inst.host_alloc)
+      // SAFETY: the host's own `__rust_alloc(size, align)`.
+      .map(|alloc| unsafe { alloc(size, align) })
+      .or_else(|| crate::gpui::host_alloc(size, align))
+      .filter(|ptr| !ptr.is_null())
+}
+
 /// A copy of `len` bytes at `ptr` in a `Vec` from Discord's allocator, which
 /// frees it.
 fn host_vec(ptr: *const u8, len: usize) -> RawVec {
-   let alloc = || {
-      INSTALLED
-         .get()
-         .and_then(|inst| inst.host_alloc)
-         // SAFETY: the host's own `__rust_alloc(len, 1)`.
-         .map(|alloc| unsafe { alloc(len, 1) })
-         .or_else(|| crate::gpui::host_alloc(len, 1))
-   };
    let dst = (len > 0 && !ptr.is_null())
-      .then(alloc)
-      .flatten()
-      .filter(|dst| !dst.is_null());
+      .then(|| host_alloc(len, 1))
+      .flatten();
    let Some(dst) = dst else {
       return RawVec {
          cap: 0,
@@ -549,6 +564,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    if INSTALLED.set(installed).is_err() {
       return;
    }
+   outgoing::install(ix, &found);
    let detour = match poll {
       None => return,
       Some(Poll::Buffered(_)) => buffered_poll_detour as *const () as usize,
@@ -638,20 +654,9 @@ unsafe fn read_headers(map: &RawHeaderMap) -> Vec<(String, String)> {
       if (bucket.tag & 0xFF) == 2 {
          continue;
       }
-      let name = if bucket.name.vtable.is_null() {
-         let idx = (bucket.name.ptr as usize) & 0xFF;
-         let Some(&std_name) = STANDARD_HEADERS.get(idx) else {
-            continue;
-         };
-         std_name.to_owned()
-      } else {
-         // SAFETY: non-null vtable means `Custom(Bytes)` holding valid ASCII
-         // header name.
-         let bytes = unsafe { read_bytes(&bucket.name) };
-         let Ok(text) = str::from_utf8(bytes) else {
-            continue;
-         };
-         text.to_owned()
+      // SAFETY: forwarded from the caller.
+      let Some(name) = (unsafe { header_name(bucket) }) else {
+         continue;
       };
       // SAFETY: `bucket.value` is a live `HeaderValue` starting with `Bytes`.
       let val_bytes = unsafe { read_bytes(&bucket.value) };
@@ -660,6 +665,23 @@ unsafe fn read_headers(map: &RawHeaderMap) -> Vec<(String, String)> {
       }
    }
    out
+}
+
+/// A bucket's name: a `StandardHeader` index after a null vtable, else `Custom(Bytes)`.
+///
+/// # Safety
+///
+/// `bucket` is in a live `http::HeaderMap`.
+unsafe fn header_name(bucket: &RawHeaderBucket) -> Option<String> {
+   if bucket.name.vtable.is_null() {
+      return STANDARD_HEADERS
+         .get((bucket.name.ptr as usize) & 0xFF)
+         .map(|&name| name.to_owned());
+   }
+   // SAFETY: a custom name is a live `Bytes`.
+   str::from_utf8(unsafe { read_bytes(&bucket.name) })
+      .ok()
+      .map(str::to_owned)
 }
 
 /// The request fields the hooks read.
@@ -700,8 +722,10 @@ unsafe fn send_detour(self_ptr: *const c_void, req: *mut c_void) -> RawPinnedFut
       panic::catch_unwind(AssertUnwindSafe(|| {
          // SAFETY: `req` is a live owned `TransportRequest` passed by
          // `libdiscord_http`, laid out as the locator found.
-         let req = unsafe { fields(req, installed.request) };
-         observe(&req.method, &req.url, &req.headers, req.body)
+         let fields = unsafe { fields(req, installed.request) };
+         // SAFETY: as above, and `self_ptr` is the transport sending it.
+         unsafe { outgoing::observe(self_ptr, req, &fields) };
+         observe(&fields.method, &fields.url, &fields.headers, fields.body)
       }))
       .inspect_err(|_| log::error!("discord desktop: send_detour panicked"))
       .ok()
@@ -1167,8 +1191,13 @@ mod body_stream {
       unsafe { &*wrapped.inner.vtable.cast::<Vtable>() }
    }
 
-   fn drop_chunk(item: &Item) {
+   /// Appends a chunk's bytes to `into` and drops the chunk.
+   fn take_chunk(item: &Item, into: &mut Vec<u8>) {
       let bytes = &item.bytes;
+      if bytes.len > 0 && !bytes.ptr.is_null() {
+         // SAFETY: a chunk's `Bytes` holds `len` bytes at `ptr`.
+         into.extend_from_slice(unsafe { slice::from_raw_parts(bytes.ptr, bytes.len) });
+      }
       // SAFETY: the chunk is ours to drop, once, through its own vtable.
       unsafe { ((*bytes.vtable).drop)(bytes.data.load(Ordering::Relaxed), bytes.ptr, bytes.len) };
    }
@@ -1195,16 +1224,7 @@ mod body_stream {
          // SAFETY: the inner stream is polled with Discord's own context.
          let item = unsafe { (inner_vtable(wrapped).poll_next)(wrapped.inner.data, cx) };
          match item.tag {
-            CHUNK => {
-               let bytes = &item.bytes;
-               if bytes.len > 0 && !bytes.ptr.is_null() {
-                  // SAFETY: a chunk's `Bytes` holds `len` bytes at `ptr`.
-                  wrapped
-                     .body
-                     .extend_from_slice(unsafe { slice::from_raw_parts(bytes.ptr, bytes.len) });
-               }
-               drop_chunk(&item);
-            },
+            CHUNK => take_chunk(&item, &mut wrapped.body),
             END => {
                wrapped.done = true;
                let original = mem::take(&mut wrapped.body);
@@ -1236,6 +1256,37 @@ mod body_stream {
 
    const unsafe fn size_hint(_this: *const c_void) -> (usize, Option<usize>) {
       (0, None)
+   }
+
+   pub enum Next {
+      Pending,
+      Chunk,
+      End,
+      /// The stream's error, the four words its item held, for the caller to drop.
+      Failed([usize; 4]),
+   }
+
+   /// Polls Discord's body `stream` once, appending a chunk to `body`.
+   ///
+   /// # Safety
+   ///
+   /// `stream` is a live boxed `dyn Stream` of Discord's body chunks, polled with `cx` on a
+   /// thread in Discord's runtime.
+   pub unsafe fn poll_inner(stream: RawPinnedFuture, cx: *mut c_void, body: &mut Vec<u8>) -> Next {
+      // SAFETY: Discord's own body stream, whose vtable has this layout.
+      let vtable = unsafe { &*stream.vtable.cast::<Vtable>() };
+      // SAFETY: forwarded from the caller.
+      let item = unsafe { (vtable.poll_next)(stream.data, cx) };
+      match item.tag {
+         CHUNK => {
+            take_chunk(&item, body);
+            Next::Chunk
+         },
+         END => Next::End,
+         PENDING => Next::Pending,
+         // SAFETY: an error item keeps its error where a chunk keeps its `Bytes`.
+         _ => Next::Failed(unsafe { ptr::from_ref(&item.bytes).cast::<[usize; 4]>().read() }),
+      }
    }
 
    unsafe fn drop(this: *mut c_void) {
@@ -1535,6 +1586,7 @@ fn front_session(
    session_request(account, path, headers)
 }
 
+/// Sends `method path` as the account in front, through Discord's API transport.
 pub fn send(
    method: &str,
    path: &str,
@@ -1542,19 +1594,7 @@ pub fn send(
    body: Vec<u8>,
 ) -> Result<Response, DiscordError> {
    let (url, merged) = front_session(path, headers)?;
-   let request = Request {
-      url,
-      method: method.to_owned(),
-      headers: merged,
-      body: (!body.is_empty()).then_some(body),
-      follow_redirects: true,
-   };
-   fetch::send(&request).map_err(|err| {
-      DiscordError::Network {
-         path:    path.to_owned(),
-         message: err.to_string(),
-      }
-   })
+   outgoing::send(method, &url, merged, body)
 }
 
 /// The app an authorize GET describes.
