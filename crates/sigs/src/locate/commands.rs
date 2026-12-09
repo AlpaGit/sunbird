@@ -771,7 +771,7 @@ fn reached_arity(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
          } else if ended {
             stale = true;
          }
-         ended = matches!(step.op, Op::Ret | Op::Jump(_));
+         ended = matches!(step.op, Op::Ret | Op::Jump(_)) || crate::index::flow::jumps_away(step);
          match step.op {
             // A branch from code already past the frame passes the same doubt
             // on.
