@@ -127,10 +127,13 @@ pub fn pending_delete(ix: &Index<'_>) -> Found<PendingDelete> {
    })
 }
 
-/// The functions that load the storage key, as a literal or a stored `&str`.
+/// The functions that load the storage key's first byte or a stored `&str` of
+/// it. macOS pools the storage keys, so loads of the key before it fall
+/// within a literal's reach of this one.
 fn key_users<'ix>(ix: &'ix Index<'ix>) -> Vec<Func<'ix>> {
-   let mut found = ix.literal(KEY).into_iter().collect::<Vec<_>>();
+   let mut found = Vec::new();
    for hit in ix.text(KEY) {
+      found.extend(ix.loaders(hit..hit + 1));
       for slot in ix.strs_over(hit) {
          if slot.ptr == hit && slot.len == KEY.len() {
             found.extend(ix.loaders(slot.slot..slot.slot + 1));
