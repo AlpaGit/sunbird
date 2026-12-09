@@ -67,7 +67,8 @@ pub fn pending_delete(ix: &Index<'_>) -> Found<PendingDelete> {
    let [load] = load[..] else {
       return Err(format!("pending actions load matched {} times", load.len()));
    };
-   let both = load.callers().and(&save.callers());
+   // Linux arm64 calls through outlined stubs.
+   let both = load.flat_callers().and(&save.flat_callers());
    let starts = both.iter().map(|func| func.start).collect::<Vec<_>>();
    let routed = ix
       .source(ENDPOINTS)
@@ -76,7 +77,7 @@ pub fn pending_delete(ix: &Index<'_>) -> Found<PendingDelete> {
       .collect::<Vec<_>>();
    let record = both
       .filter(|func| {
-         let callers = func.callers();
+         let callers = func.flat_callers();
          !func.calls().iter().any(|callee| starts.contains(callee))
             && !callers.is_empty()
             && callers.iter().all(|caller| routed.contains(&caller.start))
@@ -86,7 +87,7 @@ pub fn pending_delete(ix: &Index<'_>) -> Found<PendingDelete> {
    let replay = ix.literal(REFUSED).one("pending action replay")?;
    let replayed = replay.calls();
    let mut steps = record
-      .callers()
+      .flat_callers()
       .iter()
       .flat_map(Func::calls)
       .collect::<Vec<_>>();
