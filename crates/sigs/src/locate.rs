@@ -103,6 +103,8 @@ pub mod views;
 #[cfg(desktop_locators)]
 pub mod titlebar;
 #[cfg(desktop_locators)]
+pub mod tokio;
+#[cfg(desktop_locators)]
 pub mod wheel;
 
 #[cfg(desktop_locators)]

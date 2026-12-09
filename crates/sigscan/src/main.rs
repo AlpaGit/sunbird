@@ -301,6 +301,14 @@ fn check(
             }),
          );
          report(
+            "plugin requests",
+            http
+               .as_ref()
+               .map_err(Clone::clone)
+               .and_then(|http| locate::http::plugin_requests(ix, http))
+               .map(|found| format!("{found:x?}")),
+         );
+         report(
             "gateway send",
             locate::gateway::send(ix).map(|gw| {
                format!(
@@ -488,6 +496,14 @@ fn check(
                   .map(|layout| format!("{} {layout:x?}", at(http.poll_fn)))
                   .map_err(|err| format!("{} {err}", at(http.poll_fn)))
             }),
+         );
+         report(
+            "plugin requests",
+            http
+               .as_ref()
+               .map_err(Clone::clone)
+               .and_then(|http| locate::http::plugin_requests(ix, http))
+               .map(|found| format!("{found:x?}")),
          );
          report(
             "gateway send",
