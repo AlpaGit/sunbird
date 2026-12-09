@@ -47,7 +47,6 @@ use phoenix_runtime::{
       session_request,
       take_response,
       track_response,
-      watch_answered,
       watch_logged,
       watch_response,
    },
@@ -60,13 +59,10 @@ use phoenix_runtime::{
 use phoenix_sigs::locate::http;
 use serde::Deserialize;
 
-use crate::{
-   commands,
-   modal::{
-      self,
-      ChoiceOption,
-      ModalSection,
-   },
+use crate::modal::{
+   self,
+   ChoiceOption,
+   ModalSection,
 };
 
 /// Standard HTTP/1.x `http::header::StandardHeader` names in discriminant
@@ -705,10 +701,8 @@ unsafe fn send_detour(self_ptr: *const c_void, req: *mut c_void) -> RawPinnedFut
    let action = match observed {
       None => RequestAction::Pass,
       // SAFETY: `req` is the live request `send` was handed to own.
-      Some(Fate::NoContent(answer)) => return unsafe { answer_no_content(self_ptr, req, answer) },
-      Some(Fate::Hooks(Observed::Now(action), sent)) => with_sent(action, sent),
-      // SAFETY: `req` is the live request `send` was handed to own.
-      Some(Fate::Hooks(Observed::Later(later), sent)) => {
+      Some((Observed::Now(action), sent)) => with_sent(action, sent),
+      Some((Observed::Later(later), sent)) => {
          match unsafe { deferred::wrap(self_ptr, req, later, sent) } {
             Ok(future) => return future,
             Err(sent) => with_sent(RequestAction::Pass, sent),
@@ -773,8 +767,7 @@ unsafe fn finish(
                &sent.url,
                &sent.headers,
                sent.body,
-               commands::watch(&sent.method, &sent.url)
-                  .or_else(|| watch_response(&sent.method, &sent.url)),
+               watch_response(&sent.method, &sent.url),
             );
          }
       }))
@@ -792,59 +785,6 @@ unsafe fn finish(
       track_response(future.data.addr() as u64, in_flight);
    }
 
-   future
-}
-
-/// Hands Discord a 204 with no body for `req`, as Discord's API answers an
-/// interaction it took, and delivers `answer` once Discord has it. Discord's
-/// transport makes no response without a request, so `req` goes without its
-/// body to a local listener that answers at once with 404, and that response
-/// reaches Discord as the 204. The network error an empty URL gives would fail
-/// the interaction instead.
-///
-/// # Safety
-///
-/// `req` is null or a live request `send` may own, which this consumes.
-unsafe fn answer_no_content(
-   self_ptr: *const c_void,
-   req: *mut c_void,
-   answer: commands::Answer,
-) -> RawPinnedFuture {
-   const NO_CONTENT: u16 = 204;
-
-   let installed = INSTALLED
-      .get()
-      .expect("send_detour only runs after INSTALLED is set");
-   let mut answer = Some(answer);
-   let answered = (!req.is_null() && installed.poll.is_some())
-      .then(|| {
-         panic::catch_unwind(AssertUnwindSafe(|| {
-            // SAFETY: forwarded from the caller.
-            let sent = unsafe { fields(req, installed.request) };
-            let deliver = answer.take()?;
-            let delivered = Box::new(move || deliver.deliver());
-            let watched = watch_answered(&sent.method, &sent.url, NO_CONTENT, delivered);
-            let watched = watch_logged(&sent.method, &sent.url, &sent.headers, sent.body, watched)?;
-            // SAFETY: forwarded from the caller, and `sent` is not read again.
-            let mut req_ref = unsafe { HostRequest::at(req, installed.request) };
-            redirect_to_missing(&mut req_ref).then_some(watched)
-         }))
-         .inspect_err(|_| log::error!("discord desktop: answer_no_content panicked"))
-         .ok()
-         .flatten()
-      })
-      .flatten();
-   let Some(in_flight) = answered else {
-      // The interaction fails with the empty URL's network error.
-      log::warn!("commands: interaction left unanswered, Discord shows it failed");
-      // SAFETY: forwarded from the caller.
-      return unsafe { finish(self_ptr, req, RequestAction::Drop) };
-   };
-   // SAFETY: forward directly to the original `ReqwestTransport::send`.
-   let future = unsafe { (installed.send)(self_ptr, req) };
-   if !future.data.is_null() {
-      track_response(future.data.addr() as u64, in_flight);
-   }
    future
 }
 
@@ -1117,13 +1057,7 @@ unsafe fn streamed_poll_detour(future: *mut c_void, cx: *mut c_void) -> Streamed
    };
    // SAFETY: `locate` saw `poll` store the `u16` status at `status`, inside the
    // result.
-   let status_at = unsafe { ptr::from_mut(&mut result).byte_add(status).cast::<u16>() };
-   if let Some(answered) = in_flight.status() {
-      // SAFETY: as above.
-      unsafe { status_at.write(answered) };
-   }
-   // SAFETY: as above.
-   let status = i32::from(unsafe { status_at.read() });
+   let status = i32::from(unsafe { ptr::from_ref(&result).byte_add(status).cast::<u16>().read() });
    if result.body_kind == STREAM_BODY && !result.body.vtable.is_null() {
       result.body = body_stream::wrap(result.body, in_flight, status);
    } else if panic::catch_unwind(AssertUnwindSafe(|| {
@@ -1451,8 +1385,8 @@ mod missing {
          thread::Builder::new()
             .name("sunbird-404".to_owned())
             .spawn(move || {
-               // ponytail: one connection at a time, each bounded by WAIT; Discord sends
-               // these only for plugin commands and dropped messages.
+               // ponytail: one connection at a time, each bounded by WAIT;
+               // Discord sends these only for dropped messages.
                for stream in listener.incoming().flatten() {
                   answer(stream);
                }
@@ -1510,22 +1444,16 @@ pub fn send_channel_id(path: &str) -> Option<&str> {
    (!id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())).then_some(id)
 }
 
-/// What becomes of one of Discord's requests.
-enum Fate {
-   /// The hooks' verdict, and `phoenix.messages.onSend`'s body.
-   Hooks(Observed, Option<Vec<u8>>),
-   /// Answered here with no content, as Discord's API would.
-   NoContent(commands::Answer),
-}
-
 /// Desktop has no composer hook, so `phoenix.messages.onSend` runs on the
 /// request that posts a message, before the request hooks, and its body comes
 /// back beside their verdict.
-fn observe(method: &str, url: &str, headers: &[(String, String)], body: &[u8]) -> Fate {
+fn observe(
+   method: &str,
+   url: &str,
+   headers: &[(String, String)],
+   body: &[u8],
+) -> (Observed, Option<Vec<u8>>) {
    let path = api_path(url);
-   if let Some(answer) = path.and_then(|path| commands::intercept(method, path, body)) {
-      return Fate::NoContent(answer);
-   }
    let channel = path
       .filter(|_| method.eq_ignore_ascii_case("POST"))
       .and_then(send_channel_id);
@@ -1535,10 +1463,10 @@ fn observe(method: &str, url: &str, headers: &[(String, String)], body: &[u8]) -
    });
    let sent = match sent {
       RequestAction::Pass => None,
-      RequestAction::Drop => return Fate::Hooks(Observed::Now(RequestAction::Drop), None),
+      RequestAction::Drop => return (Observed::Now(RequestAction::Drop), None),
       RequestAction::Replace(body) => Some(body),
    };
-   Fate::Hooks(
+   (
       observe_request(method, url, headers, sent.as_deref().unwrap_or(body)),
       sent,
    )

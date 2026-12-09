@@ -698,6 +698,9 @@ pub struct WasmCommand {
    /// What `declare` declared, or `None` for a `register`ed command, which
    /// takes the text typed after its name.
    pub parameters:  Option<Vec<crate::arguments::Parameter>>,
+   /// The subcommands it declared, run by the path after its name, none for
+   /// a command without.
+   pub subcommands: Vec<crate::arguments::Subcommand>,
 }
 
 /// What a wasm slash command left to do once its reply was shown.

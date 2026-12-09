@@ -1856,38 +1856,109 @@ declare namespace Phoenix {
   }
 
   /// One value a command takes. Desktop lists it as an option in Discord's command UI; mobile
-  /// reads it from the words typed after `/name` (a `"quoted run"` counts as one word, and a last
-  /// `text` option takes the rest of the line).
+  /// reads it from the words typed after `/name` (a `"quoted run"` counts as one word, a choice
+  /// goes by its name or value, and a last `text` option takes the rest of the line).
   interface CommandOption {
     /// Lowercase, without spaces, at most 32 characters.
     name: string;
     description?: string;
-    /// `text` when left out.
-    type?: "text" | "integer" | "number" | "boolean" | "user" | "channel" | "role";
+    /// `text` when left out (`string` is the same). `mentionable` takes a user or a role, and
+    /// `attachment` a file, which desktop asks for with a file picker once the command runs and
+    /// which can't be typed on mobile.
+    type?:
+      | "text"
+      | "string"
+      | "integer"
+      | "number"
+      | "boolean"
+      | "user"
+      | "channel"
+      | "role"
+      | "mentionable"
+      | "attachment";
     /// Required options come before optional ones.
     required?: boolean;
+    /// The only values a `text`, `integer` or `number` option takes, at most 25, listed by name.
+    choices?: { name: string; value: string | number }[];
+    /// Bounds on an `integer` or `number` option.
+    minValue?: number;
+    maxValue?: number;
+    /// Bounds on a `text` option's length, in characters.
+    minLength?: number;
+    maxLength?: number;
+    /// The channel types a `channel` option takes, any when left out, as Discord numbers them
+    /// (0 text, 2 voice, 4 category, 5 announcement, ...).
+    channelTypes?: number[];
+    /// Values for a `text` option without `choices` while `typed` is in it, which desktop lists
+    /// as its choices (the first 25, and only those that come within 2 seconds). Each is shown
+    /// by `name` and fills in `value`. `ctx.subcommand` names the subcommand the option is on.
+    /// Mobile lists none and runs the command with what was typed.
+    autocomplete?(
+      typed: string,
+      ctx: CommandContext,
+    ): CommandSuggestion[] | Promise<CommandSuggestion[]>;
   }
 
-  /// What `execute` gets besides the `UiContext`: the declared options' values by name, numbers and
-  /// booleans as themselves, users, channels and roles as id strings. Options left out are missing.
+  /// A value `autocomplete` offers, shown by `name`.
+  interface CommandSuggestion {
+    name: string;
+    value: string | number;
+  }
+
+  /// A subcommand, run by its name after the command's: `/notes add ...`. Desktop lists each as
+  /// its own command, `notes add`.
+  interface Subcommand {
+    /// Lowercase, without spaces, at most 32 characters.
+    name: string;
+    description?: string;
+    options?: CommandOption[];
+  }
+
+  /// Subcommands under one name: `/notes config show`. Groups hold no groups.
+  interface SubcommandGroup {
+    name: string;
+    description?: string;
+    /// 1 to 25.
+    subcommands: Subcommand[];
+  }
+
+  /// A file an `attachment` option was given, read locally and never uploaded.
+  interface CommandFile {
+    filename: string;
+    contentType: string;
+    data: Uint8Array;
+  }
+
+  /// What `execute` gets besides the `UiContext`, for a command declaring `options` or
+  /// `subcommands`.
   interface CommandContext extends UiContext {
-    options?: Record<string, string | number | boolean>;
+    /// The options' values by name: text, numbers and booleans as themselves, users, channels,
+    /// roles and mentionables as id strings, and files as `CommandFile`. Options left out are
+    /// missing.
+    options?: Record<string, string | number | boolean | CommandFile>;
+    /// The subcommand's name after its group's, like `["config", "show"]`, empty for a command
+    /// without subcommands.
+    subcommand?: string[];
   }
 
   /// Slash commands typed in the message box. Matching ones are listed first in Discord's `/`
-  /// suggestions, and picking one fills in `/name `. Desktop lists them as a Sunbird app's
-  /// commands, with the declared `options` and none when a command declares none.
+  /// suggestions, and picking one fills in `/name `. Desktop lists them with Discord's built-in
+  /// commands, in a Sunbird section, with the declared `options` and none when a command
+  /// declares none.
   interface Commands {
     /// `execute` runs when `/name ...` is sent, with the text after the name as `args` (the
-    /// options' values in order, on desktop) and the declared options in `ctx.options`. Values
-    /// that don't fit the options show why instead of running it. Return text to send that
-    /// instead, or nothing (or a promise) to send nothing. `ctx.reply` shows text only to the
-    /// user.
+    /// options' values in order, on desktop and for a command with subcommands) and the declared
+    /// options in `ctx.options`. A command takes `options` or `subcommands`, not both, and every
+    /// mistake in them throws here. Values that don't fit the options show why instead of
+    /// running it. Return text to send that instead, or nothing (or a promise) to send nothing.
+    /// `ctx.reply` shows text only to the user.
     register(options: {
       name: string;
       description?: string;
       icon?: Icon;
       options?: CommandOption[];
+      /// 1 to 25 subcommands and groups.
+      subcommands?: (Subcommand | SubcommandGroup)[];
       execute(
         args: string,
         ctx: CommandContext,

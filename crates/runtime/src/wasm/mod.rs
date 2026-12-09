@@ -229,6 +229,8 @@ pub struct Exports {
    commands:      Option<handlers::commands_handler::Guest>,
    arguments:     Option<handlers::arguments_handler::Guest>,
    suggestions:   Option<handlers::suggestions_handler::Guest>,
+   invocations:   Option<handlers::invocations_handler::Guest>,
+   option_hints:  Option<handlers::option_suggestions_handler::Guest>,
    gif:           Option<handlers::gif_handler::Guest>,
 }
 
@@ -261,6 +263,8 @@ impl Exports {
          commands:      optional!(commands_handler),
          arguments:     optional!(arguments_handler),
          suggestions:   optional!(suggestions_handler),
+         invocations:   optional!(invocations_handler),
+         option_hints:  optional!(option_suggestions_handler),
          gif:           optional!(gif_handler),
       })
    }

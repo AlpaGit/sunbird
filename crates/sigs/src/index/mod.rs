@@ -374,7 +374,8 @@ impl<'img> Index<'img> {
          .ok_or_else(|| format!("{start:#x} starts no function"))
    }
 
-   fn funcs(&self, sites: impl IntoIterator<Item = usize>) -> Funcs<'_> {
+   /// The functions holding `sites`, each once.
+   pub fn funcs(&self, sites: impl IntoIterator<Item = usize>) -> Funcs<'_> {
       let mut list = sites
          .into_iter()
          .filter_map(|site| self.function(site))

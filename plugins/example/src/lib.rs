@@ -8,12 +8,24 @@ use exports::sunbird::plugin::{
 use sunbird::plugin::{
    commands::{
       Argument,
+      Branch,
+      Choice as OptionChoice,
+      ChoiceValue,
       Command,
+      CommandOption,
+      CommandShape,
+      Invocation,
+      OptionKind,
+      OptionValue,
       Outcome,
       Parameter,
       ParameterKind,
+      Subcommand,
+      SubcommandGroup,
+      Suggestion,
       Value as CommandValue,
       declare,
+      declare_command,
    },
    entities::Message,
    gateway::{
@@ -111,6 +123,7 @@ enum Hook {
    CopyId,
    Profile,
    Echo,
+   Notes,
    Send,
    Dialog,
    Color,
@@ -131,6 +144,7 @@ struct Held {
    _copy:     Option<Action>,
    _profile:  Option<Decorator>,
    _echo:     Option<Command>,
+   _notes:    Option<Command>,
    _send:     SendHook,
    typo:      Pattern,
 }
@@ -327,6 +341,76 @@ fn open_demo() -> Result<Demo, UiError> {
    })
 }
 
+/// `/example-notes`, with every kind of option across its subcommands:
+/// `add`, `roll`, and the `about` group's `who` and `file`.
+fn notes() -> CommandShape {
+   let leaf = |name: &str, description: &str, options| {
+      Subcommand {
+         name: name.to_owned(),
+         description: description.to_owned(),
+         options,
+      }
+   };
+   let option = |name: &str, kind| {
+      CommandOption {
+         name: name.to_owned(),
+         description: format!("The {name}"),
+         kind,
+         required: true,
+         ..Default::default()
+      }
+   };
+   let sides = [4, 6, 20].map(|sides| {
+      OptionChoice {
+         name:  format!("d{sides}"),
+         value: ChoiceValue::Integer(sides),
+      }
+   });
+   CommandShape::Subcommands(vec![
+      Branch::Subcommand(leaf("add", "Adds a note", vec![
+         CommandOption {
+            max_length: Some(200),
+            ..option("text", OptionKind::Text)
+         },
+         CommandOption {
+            required: false,
+            autocomplete: true,
+            ..option("color", OptionKind::Text)
+         },
+      ])),
+      Branch::Subcommand(leaf("roll", "Rolls a die", vec![
+         CommandOption {
+            choices: sides.to_vec(),
+            ..option("sides", OptionKind::Integer)
+         },
+         CommandOption {
+            required: false,
+            min_value: Some(1.0),
+            max_value: Some(10.0),
+            ..option("times", OptionKind::Number)
+         },
+      ])),
+      Branch::Group(SubcommandGroup {
+         name:        "about".to_owned(),
+         description: "Reads what you point at".to_owned(),
+         subcommands: vec![
+            leaf("who", "Names a user or a role", vec![
+               option("target", OptionKind::Mentionable),
+               CommandOption {
+                  required: false,
+                  channel_types: vec![0, 5],
+                  ..option("in", OptionKind::Channel)
+               },
+            ]),
+            leaf("file", "Sizes up a file, read locally", vec![option(
+               "file",
+               OptionKind::Attachment,
+            )]),
+         ],
+      }),
+   ])
+}
+
 fn button(tag: Hook, label: &str, icon: &str) -> Result<(Node, Mounted), String> {
    let node = Node::create(tag.into(), &Component::Button(Button {
       label:    label.to_owned(),
@@ -405,6 +489,14 @@ impl Plugin for Example {
                kind:        ParameterKind::Text,
                required:    false,
             }],
+         )
+         .ok(),
+         _notes:    declare_command(
+            Hook::Notes.into(),
+            "example-notes",
+            "Shows what each kind of option gives a plugin",
+            None,
+            &notes(),
          )
          .ok(),
          _send:     hook_send(Hook::Send.into()),
@@ -521,6 +613,59 @@ impl Plugin for Example {
          }
       });
       Outcome::Reply(text.unwrap_or_else(|| "(nothing)".to_owned()))
+   }
+
+   async fn invoked(_tag: Hook, invocation: Invocation, _place: Place) -> Outcome {
+      let values = invocation
+         .arguments
+         .into_iter()
+         .map(|argument| {
+            let value = match argument.value {
+               OptionValue::Text(text) => text,
+               OptionValue::Integer(number) => number.to_string(),
+               OptionValue::Number(number) => number.to_string(),
+               OptionValue::Boolean(flag) => flag.to_string(),
+               OptionValue::User(id)
+               | OptionValue::Channel(id)
+               | OptionValue::Role(id)
+               | OptionValue::Mentionable(id) => id.to_string(),
+               OptionValue::Attachment(file) => {
+                  format!(
+                     "{} ({}, {} bytes)",
+                     file.filename,
+                     file.content_type,
+                     file.bytes.len()
+                  )
+               },
+            };
+            format!("{} = {value}", argument.name)
+         })
+         .collect::<Vec<_>>();
+      Outcome::Reply(format!(
+         "{}: {}",
+         invocation.path.join(" "),
+         values.join(", ")
+      ))
+   }
+
+   async fn option_suggestions(
+      _tag: Hook,
+      _invocation: Invocation,
+      _option: String,
+      typed: String,
+      _place: Place,
+   ) -> Vec<Suggestion> {
+      let typed = typed.to_lowercase();
+      COLORS
+         .iter()
+         .filter(|color| color.0.starts_with(&typed))
+         .map(|&(value, label)| {
+            Suggestion {
+               label: label.to_owned(),
+               value: value.to_owned(),
+            }
+         })
+         .collect()
    }
 
    fn send(_tag: Hook, text: String, _place: Place) -> SendVerdict {

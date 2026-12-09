@@ -8,6 +8,7 @@ mod accessories;
 mod avatar_viewer;
 mod backdrop;
 mod badges;
+mod builtins;
 mod cache;
 mod call_buttons;
 mod call_idle;
@@ -476,6 +477,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("completions", || completions::install(&image, &ix));
    feature("double_click", || double_click::pane::install(&ix));
    feature("client_commands", || client_commands::install(&image, &ix));
+   feature("builtin_commands", || builtins::install(&image, &ix));
    let header = X86_CODE.then(|| headers::locate(&image, &ix));
    feature("accessories", || accessories::install(&image, &ix));
    feature("profile_roles", || roles::install(&ix));
