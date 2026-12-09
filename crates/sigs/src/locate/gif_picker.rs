@@ -366,11 +366,20 @@ pub fn gif_picker(ix: &Index<'_>) -> Found<GifPicker> {
 /// of the GIF the picker chose.
 ///
 /// Its async block's span is entered by one function, called only by the
-/// entity update that runs it, called only by the send itself.
+/// entity update that runs it, called only by the send itself. On Windows
+/// arm64 100825 two unrelated loads resolve to the middle of the span's name,
+/// so the name is matched from its start.
 pub fn gif_send(ix: &Index<'_>) -> Found<usize> {
    let span = ix
-      .literal(b"::chat_send_gif_link::{{closure}}")
-      .one("GIF send span")?;
+      .literal(
+         b"<discord_desktop_chat::chat::pane::ChatPaneView as \
+           discord_desktop_chat::chat::pane_pickers::PanePickers>::chat_send_gif_link::{{closure}}",
+      )
+      .one("GIF send span")
+      .or_else(|_| {
+         ix.literal(b"::chat_send_gif_link::{{closure}}")
+            .one("GIF send span")
+      })?;
    let update = span.callers().one("GIF send update")?;
    update.callers().one("GIF send").map(|func| func.start)
 }
