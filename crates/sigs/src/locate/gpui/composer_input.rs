@@ -247,17 +247,17 @@ fn context_entity(ix: &Index<'_>, body: &Func<'_>) -> Found<(usize, usize, usize
       trace(ix, &steps(ix, callback), |step, regs| {
          let Op::Call(target) = step.op else { return };
          if target != body.start {
-            if let Some((_, clone, 1)) = captured_clone(ix, regs, target) {
-               clones.push((argument(ix, regs, 0), clone));
+            if let Some((_, clone, source)) = captured_clone(ix, regs, target) {
+               clones.push((regs.get(ix.isa.sret()), clone, source));
             }
             return;
          }
          let Expr::Stack(cx) = argument(ix, regs, 2) else {
             return;
          };
-         found.extend(clones.iter().filter_map(|(into, clone)| {
+         found.extend(clones.iter().filter_map(|(into, clone, source)| {
             let Expr::Stack(into) = *into else { return None };
-            Some((usize::try_from(into - cx).ok()?, *clone, 1))
+            Some((usize::try_from(into - cx).ok()?, *clone, *source))
          }));
       });
    }
