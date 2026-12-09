@@ -604,16 +604,7 @@ fn menu_from(ix: &Index<'_>, build: Func<'_>) -> Found<MessageMenu> {
       .ok_or("MessageContextMenu channel_id offset not found")?;
 
    let regs = regs_of(ix, &steps);
-   let calls = steps
-      .iter()
-      .enumerate()
-      .filter_map(|(at, step)| {
-         match step.op {
-            Op::Call(callee) => Some((at, callee)),
-            _ => None,
-         }
-      })
-      .collect::<Vec<_>>();
+   let calls = call_steps(&steps);
    let id_calls = calls.iter().filter_map(|&(at, callee)| {
       let named = matches!(regs[at][usize::from(value)], Val::Addr(_))
          && matches!(regs[at][usize::from(len)], Val::Imm(1..64));
@@ -649,26 +640,14 @@ fn menu_from(ix: &Index<'_>, build: Func<'_>) -> Found<MessageMenu> {
       .map(|copy| copy.len)
       .ok_or("Vec<MenuItem>::push copy not found")?;
 
-   // `with_color` sits between `with_icon` and `push`, called with 2.
-   let mut setters = HashMap::<usize, bool>::new();
-   for window in calls.windows(3) {
-      let [(_, icon), (at, setter), (_, pushed)] = *window else {
-         continue;
-      };
-      if icon != with_icon || pushed != vec_push || setter == with_icon {
-         continue;
-      }
-      let danger = regs[at][usize::from(value)] == Val::Imm(2);
-      *setters.entry(setter).or_insert(true) &= danger;
-   }
-   let with_color = match setters
-      .into_iter()
-      .filter_map(|(setter, danger)| danger.then_some(setter))
-      .collect::<Vec<_>>()[..]
-   {
-      [only] => Some(only),
-      _ => None,
-   };
+   let with_color = with_color(
+      ix,
+      &build,
+      &calls,
+      &regs,
+      [with_icon, with_id, vec_push],
+      value,
+   );
 
    let mut decoded = Vec::new();
    let mut seen = HashSet::new();
@@ -742,6 +721,85 @@ fn menu_from(ix: &Index<'_>, build: Func<'_>) -> Found<MessageMenu> {
       separator_tag: separator_tag(ix, &push, &layout),
       layout,
    })
+}
+
+/// `MenuItem::with_color`, the small setter called with 2 (danger) within
+/// two calls after `with_icon`, and with nothing else. Up to 2.0.2 the builder
+/// calls it right before the push; 2.0.100825 builds the message's own
+/// actions (Delete Message among them) in a helper the builder calls, and
+/// runs another setter between the two there.
+#[cfg(desktop_locators)]
+fn with_color(
+   ix: &Index<'_>,
+   build: &Func<'_>,
+   calls: &[(usize, usize)],
+   regs: &[Regs],
+   [with_icon, with_id, vec_push]: [usize; 3],
+   value: Reg,
+) -> Option<usize> {
+   // The 2.0.2 setter is 33 bytes, a wrapper around the store.
+   const SETTER: usize = 0x80;
+   const AFTER: usize = 2;
+   let mut setters = HashMap::<usize, bool>::new();
+   let mut scan = |calls: &[(usize, usize)], regs: &[Regs]| {
+      for (index, &(_, callee)) in calls.iter().enumerate() {
+         if callee != with_icon {
+            continue;
+         }
+         for &(at, setter) in calls.iter().skip(index + 1).take(AFTER) {
+            if [with_icon, with_id, vec_push].contains(&setter) {
+               break;
+            }
+            if !ix.func(setter).is_ok_and(|func| func.size() <= SETTER) {
+               continue;
+            }
+            let danger = regs[at][usize::from(value)] == Val::Imm(2);
+            *setters.entry(setter).or_insert(true) &= danger;
+         }
+      }
+   };
+   scan(calls, regs);
+   let mut helpers = calls
+      .iter()
+      .map(|&(_, callee)| callee)
+      .filter(|&callee| callee != build.start)
+      .collect::<Vec<_>>();
+   helpers.sort_unstable();
+   helpers.dedup();
+   for helper in helpers {
+      let Ok(func) = ix.func(helper) else {
+         continue;
+      };
+      if !func.calls().contains(&with_icon) {
+         continue;
+      }
+      let steps = func.flat_steps();
+      let regs = regs_of(ix, &steps);
+      scan(&call_steps(&steps), &regs);
+   }
+   match setters
+      .into_iter()
+      .filter_map(|(setter, danger)| danger.then_some(setter))
+      .collect::<Vec<_>>()[..]
+   {
+      [only] => Some(only),
+      _ => None,
+   }
+}
+
+/// Each call in `steps` with its step index.
+#[cfg(desktop_locators)]
+fn call_steps(steps: &[Step]) -> Vec<(usize, usize)> {
+   steps
+      .iter()
+      .enumerate()
+      .filter_map(|(at, step)| {
+         match step.op {
+            Op::Call(callee) => Some((at, callee)),
+            _ => None,
+         }
+      })
+      .collect()
 }
 
 /// `&message.channel_id`'s offset in the message the builder cloned, which
