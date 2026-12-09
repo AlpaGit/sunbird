@@ -16,7 +16,6 @@ use sunbird::plugin::{
       Method,
       Request,
       Route,
-      get,
    },
    discord_write::{
       Write,
@@ -42,6 +41,10 @@ use sunbird::plugin::{
       write,
    },
    storage,
+   stores::{
+      self,
+      sql,
+   },
    tweaks::{
       Held,
       take,
@@ -69,6 +72,9 @@ use sunbird_sdk::{
 };
 
 const KEY: &str = "enabled";
+/// Subscription tags.
+const READY: u32 = 0;
+const USER_UPDATE: u32 = 1;
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
@@ -178,7 +184,8 @@ thread_local! {
    static NITRO: Cell<Option<bool>> = const { Cell::new(None) };
    static BUTTON: RefCell<Option<Toggle>> = const { RefCell::new(None) };
    static MODE: RefCell<Option<Mode>> = const { RefCell::new(None) };
-   static READY: RefCell<Option<Subscription>> = const { RefCell::new(None) };
+   /// READY and USER_UPDATE, which carry the account's Nitro.
+   static USER_EVENTS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Holds the tweak while on for a Nitro account. Without Nitro, Discord's
@@ -220,6 +227,39 @@ fn learn_nitro(user: &Value) {
    show_button(Options::load().show_button);
    if !nitro {
       warn_once();
+   }
+}
+
+/// Whether `user` is the account in front, or no account is known to tell
+/// yet, as on a first sign-in. Desktop delivers every signed-in account's
+/// READY and USER_UPDATE, and the one that changes the button is the front
+/// one's.
+fn in_front(user: &Value) -> bool {
+   current_user().is_none_or(|front| user.get("id").and_then(|id| id.unsigned()) == Some(front))
+}
+
+/// The account in front as Phoenix keeps it in its cache, `premium_type`
+/// included, so learning Nitro asks Discord nothing.
+async fn stored_user() -> Option<Value> {
+   let rows = sql("SELECT v FROM meta WHERE k = 'me'".to_owned(), Vec::new())
+      .await
+      .ok()?;
+   let column = rows.columns.iter().position(|name| name == "v")?;
+   let text = match rows.rows.first()?.get(column)? {
+      stores::Cell::Text(text) => text.clone(),
+      stores::Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok()?,
+      _ => return None,
+   };
+   Value::parse(&text)
+}
+
+/// Learns Nitro from the cache of the account in front, when it holds that
+/// account. A first sign-in has none yet, and READY tells instead.
+async fn refresh() {
+   if let Some(user) = stored_user().await
+      && in_front(&user)
+   {
+      learn_nitro(&user);
    }
 }
 
@@ -314,20 +354,39 @@ impl Plugin for AlwaysSuper {
          guild:   None,
          author:  None,
       };
-      READY.set(subscribe(0, Event::Ready.name(), all).ok());
-      if let Ok(response) = get("/users/@me".to_owned()).await
-         && (200..300).contains(&response.status)
-         && let Some(user) = Value::parse(&response.body)
-      {
-         learn_nitro(&user);
-      }
+      let events = [(READY, Event::Ready), (USER_UPDATE, Event::UserUpdate)]
+         .into_iter()
+         .filter_map(|(tag, event)| subscribe(tag, event.name(), all).ok())
+         .collect();
+      USER_EVENTS.set(events);
+      refresh().await;
       Ok(())
    }
 
-   async fn gateway_event(_tag: u32, payload: &Payload) {
-      if let Some(user) = payload.json().get("user") {
+   async fn gateway_event(tag: u32, payload: &Payload) {
+      let json = payload.json();
+      // READY carries the user beside the rest, USER_UPDATE is the user.
+      let user = if tag == READY {
+         json.get("user")
+      } else {
+         Some(json)
+      };
+      if let Some(user) = user
+         && in_front(&user)
+      {
          learn_nitro(&user);
       }
+   }
+
+   async fn account_switched(_user: u64) {
+      // The account before's Nitro says nothing about this one, so the
+      // button and the tweak wait for its own answer.
+      NITRO.set(None);
+      sync();
+      show_button(Options::load().show_button);
+      // By now the cache Phoenix shows is the new account's. A later switch
+      // that overtook this one leaves `refresh` a user not in front.
+      refresh().await;
    }
 
    fn discord_request(

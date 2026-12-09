@@ -182,7 +182,7 @@ impl host::Host for Guest {
    }
 
    fn current_user(&mut self) -> Option<u64> {
-      crate::store::current_user(&crate::state()?.files_dir())
+      crate::account::current_user()
    }
 
    fn now(&mut self) -> u64 {

@@ -23,6 +23,7 @@ use std::{
    str,
    sync::{
       Arc,
+      Once,
       OnceLock,
       atomic::{
          AtomicPtr,
@@ -36,6 +37,7 @@ use phoenix_runtime::{
    console::url_encoded,
    discord::{
       AUTHORIZE_TIMEOUT,
+      Account,
       Authorization,
       DiscordError,
       Observed,
@@ -59,10 +61,16 @@ use phoenix_runtime::{
 use phoenix_sigs::locate::http;
 use serde::Deserialize;
 
-use crate::modal::{
-   self,
-   ChoiceOption,
-   ModalSection,
+use crate::{
+   client_commands::{
+      self,
+      Front,
+   },
+   modal::{
+      self,
+      ChoiceOption,
+      ModalSection,
+   },
 };
 
 /// Standard HTTP/1.x `http::header::StandardHeader` names in discriminant
@@ -1453,6 +1461,9 @@ fn observe(
    headers: &[(String, String)],
    body: &[u8],
 ) -> (Observed, Option<Vec<u8>>) {
+   // The account switched to starts sending requests at once, whatever page
+   // it opens on.
+   phoenix_runtime::account::nudge();
    let path = api_path(url);
    let channel = path
       .filter(|_| method.eq_ignore_ascii_case("POST"))
@@ -1480,13 +1491,57 @@ fn with_sent(action: RequestAction, sent: Option<Vec<u8>>) -> RequestAction {
    }
 }
 
+/// The URL and headers of a plugin's request to `path`, with the session of
+/// the account in front.
+fn front_session(
+   path: &str,
+   headers: Vec<(String, String)>,
+) -> Result<(String, Vec<(String, String)>), DiscordError> {
+   // Discord's own record of the account switched to last, the one plugins
+   // are told is in front, so a request never goes out as another account
+   // than the last switch named. Asking the client is left for when it names
+   // none.
+   let front = phoenix_runtime::state()
+      .and_then(|state| phoenix_runtime::store::main_account(&state.files_dir()))
+      .map_or_else(client_commands::front, Front::User);
+   let front = match front {
+      Front::User(_) if !client_commands::clients_kept() => {
+         Front::Unknown("neither Client::new nor the chat bar's client is hooked")
+      },
+      front => front,
+   };
+   // What the account's own clients sign in with, compared with each session
+   // Discord's requests carried and dropped when this returns.
+   let held = match &front {
+      Front::User(user) => client_commands::credentials_of(user),
+      Front::NotReady | Front::Unknown(_) => Vec::new(),
+   };
+   let holds = |credential: &str| {
+      held
+         .iter()
+         .any(|own| own.as_slice() == credential.as_bytes())
+   };
+   let account = match &front {
+      Front::User(_) => Account::Holding(&holds),
+      Front::NotReady => return Err(DiscordError::NoSession),
+      Front::Unknown(why) => {
+         static TOLD: Once = Once::new();
+         TOLD.call_once(|| {
+            log::warn!("discord desktop: {why}, so plugin requests use the latest session");
+         });
+         Account::Latest
+      },
+   };
+   session_request(account, path, headers)
+}
+
 pub fn send(
    method: &str,
    path: &str,
    headers: Vec<(String, String)>,
    body: Vec<u8>,
 ) -> Result<Response, DiscordError> {
-   let (url, merged) = session_request(path, headers)?;
+   let (url, merged) = front_session(path, headers)?;
    let request = Request {
       url,
       method: method.to_owned(),

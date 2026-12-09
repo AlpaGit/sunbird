@@ -1053,6 +1053,10 @@ declare namespace Phoenix {
     /// Runs when the plugin is turned off, reloaded or removed. Hooks and settings go away on their
     /// own, anything else the plugin started is its to undo here.
     onUnload(cleanup: () => void): void;
+    /// Runs with the user id of the signed-in account that came to the front. Desktop Phoenix keeps
+    /// every signed-in account connected and a switch only changes which one is shown, so no
+    /// `READY` marks it. By then `phoenix.discord` requests go out as the new account. Desktop only.
+    onAccountSwitch(handler: (userId: string) => void): void;
     /// Reaches any host with `http`, and throws without it.
     fetch(url: string, init?: FetchInit): Promise<FetchResponse>;
     /// Resolves after `ms` milliseconds, at most an hour. QuickJS has no `setTimeout`.

@@ -17,6 +17,7 @@ use rquickjs::{
 };
 
 use crate::{
+   account::FrontAccount,
    discord::{
       Authorization,
       DiscordError,
@@ -734,6 +735,13 @@ pub trait Platform: Sync {
    /// returns its JSON reply, on clients that have the command layer.
    fn command(&self, _name: &str, _request: &str) -> Result<String, DiscordError> {
       Err(DiscordError::NoCommands)
+   }
+
+   /// The account in front, on a platform that keeps several signed in at
+   /// once. Plugin hooks ask from Discord's own threads, so it reads only
+   /// what the platform already holds and never calls into Discord.
+   fn front_account(&self) -> FrontAccount {
+      FrontAccount::Untracked
    }
 
    /// Keeps the platform's own JS state in `ctx`'s userdata.

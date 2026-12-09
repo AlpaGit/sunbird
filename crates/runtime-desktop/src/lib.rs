@@ -149,6 +149,7 @@ use phoenix_runtime::{
    WasmDecorator,
    WasmGifAction,
    WasmTab,
+   account::FrontAccount,
    discord::{
       Authorization,
       DiscordError,
@@ -804,6 +805,19 @@ impl Platform for Desktop {
             },
          }
       })
+   }
+
+   fn front_account(&self) -> FrontAccount {
+      // Discord's own record of the account switched to last, a file it
+      // writes on every switch. Asking a client instead runs Discord's
+      // command runner, which takes the store's lock and panics on a thread
+      // already holding it for write, as a plugin's gateway hook does.
+      let Some(state) = phoenix_runtime::state() else {
+         return FrontAccount::NotReady;
+      };
+      phoenix_runtime::store::main_account(&state.files_dir())
+         .and_then(|id| id.parse().ok())
+         .map_or(FrontAccount::Untracked, FrontAccount::User)
    }
 
    fn mount_button(

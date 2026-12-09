@@ -472,6 +472,25 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
          },
       },
       Handler {
+         export:  "account-handler",
+         grant:   None,
+         methods: &["account_switched"],
+         items:   quote! {
+            /// Another signed-in account came to the front, `user`. Desktop
+            /// keeps every account connected, so a switch sends no READY. By
+            /// now `current_user` names `user` and Discord requests go out as
+            /// it.
+            async fn account_switched(_user: u64) {}
+         },
+         forward: quote! {
+            impl #handlers::account_handler::Guest for SunbirdExports {
+               async fn switched(user: u64) {
+                  <#ty as Plugin>::account_switched(user).await;
+               }
+            }
+         },
+      },
+      Handler {
          export:  "commands-handler",
          grant:   None,
          methods: &["command"],

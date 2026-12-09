@@ -232,6 +232,7 @@ pub struct Exports {
    invocations:   Option<handlers::invocations_handler::Guest>,
    option_hints:  Option<handlers::option_suggestions_handler::Guest>,
    gif:           Option<handlers::gif_handler::Guest>,
+   account:       Option<handlers::account_handler::Guest>,
 }
 
 use bindings::exports::sunbird::plugin as handlers;
@@ -266,6 +267,7 @@ impl Exports {
          invocations:   optional!(invocations_handler),
          option_hints:  optional!(option_suggestions_handler),
          gif:           optional!(gif_handler),
+         account:       optional!(account_handler),
       })
    }
 }
@@ -987,6 +989,22 @@ impl Host {
             }
          })
       }));
+   }
+
+   /// Tells every running plugin that exports `account-handler` that `user`
+   /// came to the front.
+   pub fn account_switched(&self, user: u64) {
+      let plugins = lock(&self.plugins).values().cloned().collect::<Vec<_>>();
+      for session in plugins.iter().filter_map(|plugin| plugin.session()) {
+         session.run(Box::new(move |accessor, instance| {
+            Box::pin(async move {
+               match instance.account.as_ref() {
+                  Some(handler) => handler.call_switched(accessor, user).await,
+                  None => Ok(()),
+               }
+            })
+         }));
+      }
    }
 
    /// Each running plugin's settings choices, for `plugins.json`.

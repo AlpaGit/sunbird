@@ -38,6 +38,16 @@ interface host {
    defer: func(tag: u32, id: snowflake);
 }
 
+/// Exported by a plugin that follows account switches.
+interface account-handler {
+   use types.{snowflake};
+
+   /// Another signed-in account came to the front, `user`. Desktop keeps every signed-in account
+   /// connected and a switch only changes which one is shown, so no READY marks it. By now
+   /// `host.current-user` names `user` and Discord requests go out as it. Only Desktop tells.
+   switched: async func(user: snowflake);
+}
+
 interface log {
    enum level { debug, info, warn, error }
 
