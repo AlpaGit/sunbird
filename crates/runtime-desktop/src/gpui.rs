@@ -275,6 +275,12 @@ pub fn gpui_rems(rems: f32) -> u64 {
    (u64::from(rems.to_bits()) << 32) | 1
 }
 
+/// `px` at Discord's 100% zoom, where a rem is 16px, as rems that follow the
+/// zoom like Discord's own message text.
+pub fn zoomed(px: f32) -> u64 {
+   gpui_rems(px / 16.0)
+}
+
 /// Encodes `Some(Length::Definite(DefiniteLength::Fraction(f)))`, a share of
 /// the parent like [`W_FULL`].
 pub fn fraction(f: f32) -> u64 {
@@ -1053,6 +1059,9 @@ impl Style {
 struct Builder {
    sym:   &'static GpuiSymbols,
    theme: chrome::Theme,
+   /// Encodes text and icon sizes given in px: [`gpui_px`], or [`zoomed`]
+   /// under messages.
+   size:  fn(f32) -> u64,
 }
 
 impl Builder {
@@ -1060,6 +1069,15 @@ impl Builder {
       Self {
          sym,
          theme: chrome::Theme::live(),
+         size: gpui_px,
+      }
+   }
+
+   /// `self` with its text and icon sizes following Discord's zoom.
+   fn zoomed(self) -> Self {
+      Self {
+         size: zoomed,
+         ..self
       }
    }
 
@@ -1417,8 +1435,8 @@ impl Builder {
       let str_into_any = self.sym.str_into_any?;
       let mut line_div = self.raw_div();
       self.style_div(&mut line_div, |s| {
-         s.length(s.at.font_size, gpui_px(font_px));
-         s.length(s.at.line_height, gpui_px(font_px + 4.0));
+         s.length(s.at.font_size, (self.size)(font_px));
+         s.length(s.at.line_height, (self.size)(font_px + 4.0));
          s.hsla(s.at.text_color, color_hsla);
          if let (Some(field), Some(weight)) = (s.at.font_weight, weight) {
             // `Some(FontWeight(weight))`, laid out as `Some(f32)`.
@@ -1860,7 +1878,7 @@ pub fn wrap_with_accessories(
    if sym.div_push_any.is_none() || sym.str_into_any.is_none() {
       return false;
    }
-   let b = Builder::new(sym);
+   let b = Builder::new(sym).zoomed();
 
    // SAFETY: takes ownership of the original rendered `AnyElement` out of
    // `sret`; we write the replacement `AnyElement` back into `sret` before
@@ -1886,12 +1904,14 @@ pub fn wrap_with_accessories(
 
    if !header.is_empty() || !lines.is_empty() {
       let mut acc_box = b.v_stack(2.0);
-      // Indent accessories under the message text column.
+      // Indent accessories under the message text column, which starts
+      // 4.5rem into the row: 72px at 100% zoom and 79px at 110%, as Discord's
+      // zoom sets the rem size.
       b.style_div(&mut acc_box, |s| {
          let [_, right, bottom, left] = s.at.padding;
-         s.length(right, gpui_px(16.0));
-         s.length(bottom, gpui_px(4.0));
-         s.length(left, gpui_px(72.0));
+         s.length(right, gpui_rems(1.0));
+         s.length(bottom, gpui_rems(0.25));
+         s.length(left, gpui_rems(4.5));
       });
       if !header.is_empty() {
          acc_box = b.push_div(acc_box, inline_row(&b, header, 12.0));
@@ -2274,6 +2294,11 @@ pub fn locate_img(ix: &crate::located::LazyIndex<'_>) {
 /// `radius`, as an `AnyElement`. A source that parses as a URL is fetched by
 /// GPUI's HTTP client, anything else is read through Discord's asset loader.
 pub fn image_any(source: &str, width: f32, height: f32, radius: f32) -> Option<RawAnyElement> {
+   image_sized(source, gpui_px(width), gpui_px(height), radius)
+}
+
+/// [`image_any`] with `width` and `height` as encoded lengths.
+fn image_sized(source: &str, width: u64, height: u64, radius: f32) -> Option<RawAnyElement> {
    let sym = SYMBOLS.get()?;
    let img = IMG.get()?;
    let mut built = RawImg::zeroed();
@@ -2305,8 +2330,8 @@ pub fn image_any(source: &str, width: f32, height: f32, radius: f32) -> Option<R
          ptr: style,
          at:  &sym.layout.style,
       };
-      s.length(s.at.size[0], gpui_px(width));
-      s.length(s.at.size[1], gpui_px(height));
+      s.length(s.at.size[0], width);
+      s.length(s.at.size[1], height);
       s.lengths(&s.at.corner_radii, gpui_px(radius));
       s.float(s.at.flex_shrink, 0.0);
    }
@@ -2392,7 +2417,10 @@ fn inline_row_weighted(b: &Builder, pieces: &[Piece], font_px: f32, weight: Opti
             let image = icon
                .uri
                .as_deref()
-               .and_then(|uri| image_any(uri, size, size, f32::from(icon.radius).min(size / 2.0)));
+               .and_then(|uri| {
+                  let radius = f32::from(icon.radius).min(size / 2.0);
+                  image_sized(uri, (b.size)(size), (b.size)(size), radius)
+               });
             let mut element = image.unwrap_or_else(|| {
                if icon.frames.len() > 1 {
                   DREW_ANIMATED.set(true);
@@ -2401,7 +2429,7 @@ fn inline_row_weighted(b: &Builder, pieces: &[Piece], font_px: f32, weight: Opti
                   b,
                   svg,
                   icon.path(),
-                  gpui_px(size),
+                  (b.size)(size),
                   icon.color.map_or(hsla, argb_to_hsla),
                )
             });

@@ -92,9 +92,10 @@ impl Look {
       self
    }
 
-   fn apply(&self, s: &Style) {
-      s.length(s.at.font_size, gpui_px(self.px));
-      s.length(s.at.line_height, gpui_px(self.line));
+   /// Styles `s` with sizes encoded by `size`.
+   fn apply(&self, s: &Style, size: fn(f32) -> u64) {
+      s.length(s.at.font_size, size(self.px));
+      s.length(s.at.line_height, size(self.line));
       s.hsla(s.at.text_color, self.color);
       if let (Some(field), Some(weight)) = (s.at.font_weight, self.weight) {
          s.float(field, weight);
@@ -334,7 +335,7 @@ impl Painter<'_> {
                   let shown = emoji
                      .url(if jumbo { 96 } else { 48 })
                      .filter(|_| !matches!(spoiler, Some((_, false))))
-                     .and_then(|url| super::image_any(&url, px, px, 0.0));
+                     .and_then(|url| super::image_sized(&url, (b.size)(px), (b.size)(px), 0.0));
                   match shown {
                      Some(mut image) => {
                         let mut holder = b.raw_div();
@@ -424,7 +425,7 @@ impl Painter<'_> {
       let str_into_any = b.sym.str_into_any?;
       let mut div = b.raw_div();
       b.style_div(&mut div, |s| {
-         look.apply(s);
+         look.apply(s, b.size);
          if !wrap {
             s.float(s.at.flex_shrink, 0.0);
             s.set(s.at.white_space, WHITE_SPACE_NOWRAP);
