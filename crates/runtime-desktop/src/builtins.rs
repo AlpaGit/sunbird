@@ -20,6 +20,7 @@ use std::{
          AtomicU8,
          Ordering,
       },
+      mpsc,
    },
    time::{
       Duration,
@@ -1190,23 +1191,46 @@ fn refresh(command: &str, parameter: &str, typed: String) {
    cached.insert(key.clone(), (typed.clone(), values));
    drop(suggested);
    let channel = Some(SUBMITTED.get()).filter(|&channel| channel != 0);
-   let asked = std::thread::Builder::new()
+   if let Some(asks) = ASKS.get_or_init(suggester) {
+      let _ = asks.send((key, typed, channel));
+   }
+}
+
+type Ask = ((String, String), String, Option<u64>);
+static ASKS: OnceLock<Option<mpsc::Sender<Ask>>> = OnceLock::new();
+
+/// One thread asking plugins for suggestions off Discord's threads, skipping
+/// text typed over since it was queued.
+fn suggester() -> Option<mpsc::Sender<Ask>> {
+   let (asks, queued) = mpsc::channel::<Ask>();
+   let asking = |key: &(String, String), typed: &str| {
+      SUGGESTED
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .as_ref()
+         .and_then(|suggested| suggested.get(key))
+         .is_some_and(|(asked, _)| asked == typed)
+   };
+   std::thread::Builder::new()
       .name("sunbird-suggest".to_owned())
       .spawn(move || {
-         let values = js::suggest(&key.0, &key.1, typed.clone(), channel);
-         let Some(values) = values else {
-            return;
-         };
-         let mut suggested = SUGGESTED.lock().unwrap_or_else(PoisonError::into_inner);
-         if let Some((asked, kept)) = suggested.get_or_insert_with(HashMap::new).get_mut(&key)
-            && *asked == typed
-         {
-            *kept = values;
+         for (key, typed, channel) in queued {
+            if !asking(&key, &typed) {
+               continue;
+            }
+            let values = js::suggest(&key.0, &key.1, typed.clone(), channel);
+            let mut suggested = SUGGESTED.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(values) = values
+               && let Some((asked, kept)) = suggested.get_or_insert_with(HashMap::new).get_mut(&key)
+               && *asked == typed
+            {
+               *kept = values;
+            }
          }
-      });
-   if let Err(err) = asked {
-      log::error!("built-in commands: {err}");
-   }
+      })
+      .inspect_err(|err| log::error!("built-in commands: {err}"))
+      .ok()
+      .map(|_| asks)
 }
 
 /// The plugin command `text` names, as Discord matches a built-in, and the
@@ -1789,22 +1813,17 @@ const fn drawn_channel() -> Option<u64> {
 /// `arguments` with each picked suggestion's label, which the message box
 /// keeps, turned back into its value.
 fn chosen(command: &str, mut arguments: Vec<Argument>) -> Vec<Argument> {
-   let offered = OFFERED
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .clone();
-   let Some(offered) = offered else {
-      return arguments;
-   };
+   let offered = OFFERED.lock().unwrap_or_else(PoisonError::into_inner);
    for argument in &mut arguments {
-      let Value::Text(text) = &mut argument.value else {
-         continue;
-      };
-      let key = (command.to_owned(), argument.name.clone(), text.clone());
-      if let Some(value) = offered.get(&key) {
+      if let Value::Text(text) = &mut argument.value
+         && let Some(value) = offered.as_ref().and_then(|offered| {
+            offered.get(&(command.to_owned(), argument.name.clone(), text.clone()))
+         })
+      {
          text.clone_from(value);
       }
    }
+   drop(offered);
    arguments
 }
 
