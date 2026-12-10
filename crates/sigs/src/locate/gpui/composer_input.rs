@@ -6,7 +6,7 @@ use super::{
    current_view,
    trace,
    unique,
-   verify_composer_args,
+   composer_window,
 };
 use crate::{
    Found,
@@ -476,7 +476,10 @@ fn draws_editor(ix: &Index<'_>, render: &Func<'_>, editor: usize) -> bool {
 /// the callback reads exactly its pointer and length for the mention edit.
 pub fn locate(ix: &Index<'_>) -> Found<ComposerInput> {
    let (editor, update_entity, insert_text) = mention(ix)?;
-   verify_composer_args(ix, current_view(ix)?)?;
+   // The pane's channel comes after it only while the Window is the fourth.
+   if composer_window(ix, current_view(ix)?)? != 3 {
+      return Err("the composer render no longer takes its channel second".into());
+   }
    let render = ix.func(crate::locate::composer::composer_buttons(ix)?)?;
    if !draws_editor(ix, &render, editor) {
       return Err("composer does not draw the mention action's editor".to_owned());
