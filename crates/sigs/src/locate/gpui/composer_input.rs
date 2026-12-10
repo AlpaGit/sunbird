@@ -200,6 +200,8 @@ pub fn focus(ix: &Index<'_>) -> Found<RichTextFocus> {
    if !loads(ix, clone, source, 8) {
       return Err("the weak entity's id no longer opens it".into());
    }
+   // arm64 2.0.101321 adds 0x4000 to the Window first, past ldr's reach.
+   let window = parameter(ix, 1);
    let mut focused = None;
    trace(ix, &steps(ix, &ix.func(test)?), |step, regs| {
       if focused.is_none()
@@ -209,9 +211,13 @@ pub fn focus(ix: &Index<'_>) -> Found<RichTextFocus> {
             size: 4,
             ..
          } = step.op
-         && regs.get(base) == parameter(ix, 1)
       {
-         focused = usize::try_from(offset).ok();
+         let bias = match regs.get(base) {
+            read if read == window => Some(0),
+            Expr::Offset(read, bias) if *read == window => Some(bias),
+            _ => None,
+         };
+         focused = bias.and_then(|bias| usize::try_from(bias.checked_add(offset)?).ok());
       }
    });
    Ok(RichTextFocus {
