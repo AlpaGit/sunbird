@@ -153,6 +153,10 @@ mod x86 {
             break;
          }
          let insn = decoder.decode();
+         // A thunk's size runs past its `ret` into padding cut off mid-instruction.
+         if insn.mnemonic() == Mnemonic::Ret {
+            break;
+         }
          if insn.is_invalid() {
             return Volume::Clobbered;
          }
