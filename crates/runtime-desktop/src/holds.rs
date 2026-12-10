@@ -69,8 +69,66 @@ struct Held {
    hold:  Hold,
 }
 
+impl Hold {
+   /// What the hold patches, for a plugin whose hold this build lacks.
+   const fn what(self) -> &'static str {
+      match self {
+         Self::HiddenCount(_) => "request counts",
+         Self::CallIdleOff(_) => "call idle timers",
+         Self::AvatarViewer => "avatar viewer",
+         Self::FavoriteMedia => "favorite media",
+         Self::StreamQuality => "stream quality",
+         Self::CollapsedChannels => "channel sidebar",
+         Self::ExpandRoles => "profile roles",
+         Self::StayAfterForward => "forwarding",
+         Self::OpenUnloadedUsers => "user links",
+         Self::SuperReactions => "super reactions",
+         Self::QuickReactions(_) => "quick reactions",
+         Self::SoundVolume(_) => "sound volume",
+         Self::HiddenGift => "gift button",
+         Self::HiddenCalls => "DM call buttons",
+         Self::HiddenRow(_) => "DM list rows",
+         Self::NoF1 => "F1 key",
+         Self::Spotify(_) => "Spotify",
+         Self::WheelLineHeight => "scroll wheel",
+         Self::NativeTitlebar => "titlebar",
+         Self::NoMessageFade => "message fade",
+         Self::CtrlEnterSend => "message box keys",
+         Self::GifPaste => "GIF picker",
+      }
+   }
+}
+
 static HELD: Mutex<Vec<Held>> = Mutex::new(Vec::new());
 static NEXT: AtomicU64 = AtomicU64::new(1);
+/// Each plugin and what it tried to hold that this build lacks. One entry
+/// per plugin and label, so it stays as small as the plugin list.
+static MISSING: Mutex<Vec<(String, &'static str)>> = Mutex::new(Vec::new());
+
+/// What plugin `owner` tried to hold on this Discord build and could not.
+pub fn missing(owner: &str) -> Vec<&'static str> {
+   MISSING
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .iter()
+      .filter_map(|(known, what)| (known == owner).then_some(*what))
+      .collect()
+}
+
+fn note(owner: &str, hold: Hold, taken: bool) {
+   let what = hold.what();
+   let mut missing = MISSING.lock().unwrap_or_else(PoisonError::into_inner);
+   let at = missing
+      .iter()
+      .position(|(known, label)| known == owner && *label == what);
+   match (at, taken) {
+      (Some(at), true) => {
+         missing.remove(at);
+      },
+      (None, false) => missing.push((owner.to_owned(), what)),
+      _ => {},
+   }
+}
 
 /// Takes `hold` for plugin `owner`, or `None` where this build lacks it.
 pub fn take(owner: &str, hold: Hold) -> Option<u64> {
@@ -114,6 +172,7 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::HiddenRow(_) => composer::buttons::ids_hooked(),
       Hold::HiddenCount(_) | Hold::CallIdleOff(_) | Hold::NoF1 => true,
    };
+   note(owner, hold, taken);
    if !taken {
       return None;
    }

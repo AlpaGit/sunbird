@@ -2537,31 +2537,6 @@ pub fn decorate_label(slot: *mut RawAnyElement, start: &[Piece], end: &[Piece], 
 // Sunbird Categorized Native GPUI Settings Page
 // ---------------------------------------------------------------------------
 
-const DESKTOP_FULL: &[&str] = &[
-   "silent-typing",
-   "message-latency",
-   "message-logger",
-   "no-profile-themes",
-   "no-reply-mention",
-   "spoiler-mode",
-   "text-replace",
-   "view-raw",
-   "global-badges",
-   "dearrow",
-   "translate",
-   "clear-urls",
-   "fix-embeds",
-   "platform-indicators",
-   "disable-call-idle",
-   "font-changer",
-   "collapse-channels",
-   "desktop-themes",
-   "fakenitro",
-   "member-count",
-   "read-all",
-   "view-icons",
-];
-
 const DESKTOP_PARTIAL: &[&str] = &["hide-composer-buttons", "reviewdb"];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2569,20 +2544,18 @@ enum DesktopCompat {
    Full,
    Partial,
    Unsupported,
-   Unverified,
 }
 
 impl DesktopCompat {
    fn of(name: &str, platform: &phoenix_runtime::PluginPlatform) -> Self {
       if !platform.supported() {
          Self::Unsupported
-      } else if !matches!(platform, phoenix_runtime::PluginPlatform::All) || DESKTOP_FULL.contains(&name)
+      } else if matches!(platform, phoenix_runtime::PluginPlatform::All)
+         && DESKTOP_PARTIAL.contains(&name)
       {
-         Self::Full
-      } else if DESKTOP_PARTIAL.contains(&name) {
          Self::Partial
       } else {
-         Self::Unverified
+         Self::Full
       }
    }
 
@@ -2591,7 +2564,6 @@ impl DesktopCompat {
          Self::Full => None,
          Self::Partial => Some("Partial Desktop"),
          Self::Unsupported => Some("Unsupported"),
-         Self::Unverified => Some("Unverified"),
       }
    }
 
@@ -2603,8 +2575,6 @@ impl DesktopCompat {
          Self::Partial => Some(([0.10, 0.85, 0.52, 0.14], [0.11, 0.92, 0.72, 1.0])),
          // Soft violet/purple — distinct from neutral buttons and red Remove
          Self::Unsupported => Some(([0.76, 0.72, 0.62, 0.18], [0.76, 0.86, 0.82, 1.0])),
-         // Soft sky blue
-         Self::Unverified => Some(([0.58, 0.78, 0.60, 0.14], [0.58, 0.88, 0.80, 1.0])),
       }
    }
 }
@@ -2660,7 +2630,7 @@ impl CatalogGroup {
          None => "Show All",
          Some(Self::Desktop) => "Desktop Ready",
          Some(Self::Partial) => "Partial Desktop Support",
-         Some(Self::Other) => "Unsupported & Unverified",
+         Some(Self::Other) => "Unsupported",
       }
    }
 
@@ -2668,7 +2638,7 @@ impl CatalogGroup {
       match DesktopCompat::of(&item.name, &item.platform) {
          DesktopCompat::Full => Self::Desktop,
          DesktopCompat::Partial => Self::Partial,
-         DesktopCompat::Unsupported | DesktopCompat::Unverified => Self::Other,
+         DesktopCompat::Unsupported => Self::Other,
       }
    }
 }

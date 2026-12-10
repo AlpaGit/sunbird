@@ -138,6 +138,9 @@ fn toolbar_actions(b: &Builder) -> RawDiv {
    actions
 }
 
+/// HSLA red for a plugin whose patch this Discord build lacks.
+const BROKEN: [f32; 4] = [0.0, 0.85, 0.68, 1.0];
+
 /// A plugin's card: its name, description and desktop support on the left,
 /// the gear or info icon and its switch on the right.
 fn card(b: &Builder, plugin: &PluginInfo) -> RawDiv {
@@ -150,7 +153,12 @@ fn card(b: &Builder, plugin: &PluginInfo) -> RawDiv {
       desc.push_str("Error: ");
       desc.push_str(err);
    }
-   let badge = b.compat_badge(DesktopCompat::of(&plugin.name, &plugin.header.platform));
+   let broken = plugin.state.is_on() && !crate::holds::missing(&plugin.name).is_empty();
+   let badge = if broken {
+      b.chip("Broken on this Discord build", BROKEN, 0.14)
+   } else {
+      b.compat_badge(DesktopCompat::of(&plugin.name, &plugin.header.platform))
+   };
    let text = card_text(b, &plugin.name, &desc, badge);
 
    let mut controls = b.h_row(8.0, false);
