@@ -283,6 +283,8 @@ pub fn fraction(f: f32) -> u64 {
 
 /// `CursorStyle::PointingHand`.
 const CURSOR_POINTING_HAND: u8 = 5;
+/// `Position::Absolute`.
+const POSITION_ABSOLUTE: u8 = 1;
 
 /// A press on a plain element made clickable by [`Builder::clickable`]. It is
 /// zero-sized, so the action's id plus one rides in its data pointer, which
@@ -1871,8 +1873,6 @@ pub fn wrap_with_accessories(
       // The text color is inherited by child text runs.
       b.style_div(&mut outer, |s| {
          s.hsla(s.at.text_color, hsla);
-         s.length(s.at.border_widths[3], gpui_px(3.0));
-         s.hsla(s.at.border_color, hsla);
          // A faint wash of the tint behind the whole row.
          let [h, sat, l, _] = hsla;
          s.solid_background([h, sat, l, 0.12]);
@@ -1917,6 +1917,19 @@ pub fn wrap_with_accessories(
          }
       }
       outer = b.push_div(outer, acc_box);
+   }
+
+   if let Some(argb) = tint {
+      // A left border would push the row's content 3px right of untinted
+      // rows, so the accent bar floats over the row's edge instead.
+      let mut bar = b.raw_div();
+      b.style_div(&mut bar, |s| {
+         s.set(s.at.position, POSITION_ABSOLUTE);
+         s.lengths(&[s.at.inset[0], s.at.inset[2], s.at.inset[3]], gpui_px(0.0));
+         s.length(s.at.size[0], gpui_px(3.0));
+         s.solid_background(argb_to_hsla(argb));
+      });
+      outer = b.push_div(outer, bar);
    }
 
    b.write_any(outer, sret);
