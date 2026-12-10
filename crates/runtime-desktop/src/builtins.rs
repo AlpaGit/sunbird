@@ -760,15 +760,6 @@ unsafe fn replace_string(at: *mut u8, text: &str) -> bool {
 /// which come out with `/shrug`'s id, their own.
 unsafe extern "C" fn collect(out: *mut u8, iter: *mut usize) -> *mut u8 {
    let orig = orig(&COLLECT);
-   // The first listing is Discord's own, read to check the ids' layout.
-   if let Some(state) = STATE.get()
-      && IDS_FIT.load(Ordering::Acquire) == UNSURE
-   {
-      // SAFETY: forwards the listing's arguments.
-      let listed = unsafe { orig(out, iter) };
-      let _ = std::panic::catch_unwind(|| ids_fit(state, out));
-      return listed;
-   }
    let copy = STATE.get().and_then(|state| {
       let copy = std::panic::catch_unwind(current).ok().flatten()?;
       let table = &state.table;
@@ -787,8 +778,11 @@ unsafe extern "C" fn collect(out: *mut u8, iter: *mut usize) -> *mut u8 {
    // SAFETY: forwards the listing's arguments.
    let listed = unsafe { orig(out, iter) };
    if let Some((state, copy)) = copy {
-      // SAFETY: `out` is the `Vec` of commands the listing just collected.
-      let named = std::panic::catch_unwind(|| unsafe { name_listed(state, copy, out) });
+      // SAFETY: `out` is the `Vec` of commands the listing just collected,
+      // whose ids' layout is checked before any is written.
+      let named = std::panic::catch_unwind(|| {
+         ids_fit(state, out) && unsafe { name_listed(state, copy, out) }
+      });
       if !matches!(named, Ok(true)) {
          log::warn!("built-in commands: the plugin commands' ids are not set");
       }
@@ -796,16 +790,19 @@ unsafe extern "C" fn collect(out: *mut u8, iter: *mut usize) -> *mut u8 {
    listed
 }
 
-/// Checks every command listed in `vec` reads as a built-in's `-{kind}` id,
-/// turning plugin commands off for good when not. An empty or unreadable
-/// listing decides nothing.
-fn ids_fit(state: &State, vec: *const u8) {
+/// Whether the commands listed in `vec` read as built-ins' `-{kind}` ids,
+/// checked on the first listing and turning plugin commands off for good when
+/// not.
+fn ids_fit(state: &State, vec: *const u8) -> bool {
+   if IDS_FIT.load(Ordering::Acquire) != UNSURE {
+      return IDS_FIT.load(Ordering::Acquire) == FITS;
+   }
    let size = state.code.command_size;
    let Some([cap, items, len]) = peek::<3>(vec as usize) else {
-      return;
+      return false;
    };
    if len == 0 && cap == 0 {
-      return;
+      return false;
    }
    let fits = (1..=cap.min(256)).contains(&len)
       && (0..len).all(|at| {
@@ -823,6 +820,7 @@ fn ids_fit(state: &State, vec: *const u8) {
           not listed"
       );
    }
+   fits
 }
 
 /// Gives the plugin commands listed in `vec`, after `/shrug`, their own ids.
