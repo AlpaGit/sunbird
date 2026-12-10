@@ -953,6 +953,14 @@ fn aarch64(code: &[u8], pc: usize, steps: &mut Vec<Step>) {
             *value = None;
          }
       }
+      // A page another instruction overwrote is no base for later offsets.
+      if !matches!(insn, Insn::Adrp { .. }) {
+         for (reg, page) in pages.iter_mut().enumerate() {
+            if writes & 1 << reg != 0 {
+               *page = (usize::MAX, 0);
+            }
+         }
+      }
       if let Op::Imm { reg, value } = op
          && let Some(slot) = held.get_mut(usize::from(reg))
       {
