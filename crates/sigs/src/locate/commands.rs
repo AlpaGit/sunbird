@@ -94,6 +94,7 @@ const BUILTIN_ANCHORS: [(&[u8], &[u8]); 2] = [
 const NAME_REACH: usize = 0x40;
 const MAX_ENTRY: usize = 0x100;
 const MAX_NAME: usize = 32;
+const MAX_SHIM: usize = 0x100;
 const MAX_KEY: usize = 128;
 const MAX_TEXT: usize = 256;
 const MAX_OPTIONS: usize = 25;
@@ -148,10 +149,42 @@ pub struct BuiltinTable {
 /// Two anchors give the name's distance and the stride; an entry starts where
 /// most of them are loaded.
 pub fn builtin_table(ix: &Index<'_>) -> Found<BuiltinTable> {
-   let anchors = BUILTIN_ANCHORS.map(|(name, key)| builtin_entry(ix, name, key));
-   let [Some((shrug, name_at)), Some((tableflip, tableflip_name_at))] = anchors else {
-      return Err(format!("built-in command anchors: {anchors:x?}"));
-   };
+   let [shrugs, tableflips] = BUILTIN_ANCHORS.map(|(name, key)| builtin_entry(ix, name, key));
+   if shrugs.is_empty() || tableflips.is_empty() {
+      return Err(format!("built-in command anchors: {:x?}", [shrugs, tableflips]));
+   }
+   // 101321 keeps two copies of the table, and getBuiltInCommands reads one of them.
+   let mut tables = Vec::new();
+   let mut why = None;
+   for &shrug in &shrugs {
+      for &tableflip in &tableflips {
+         match table_from(ix, shrug, tableflip) {
+            Ok(table) => tables.push(table),
+            Err(err) => why = Some(err),
+         }
+      }
+   }
+   let copies = tables.len();
+   if copies > 1 {
+      tables.retain(|table| listing(ix, table).is_ok());
+   }
+   match <[_; 1]>::try_from(tables) {
+      Ok([table]) => Ok(table),
+      Err(_) if copies == 0 => Err(why.unwrap_or_default()),
+      Err(tables) => {
+         Err(format!(
+            "getBuiltInCommands reads {} of {copies} built-in command tables",
+            tables.len()
+         ))
+      },
+   }
+}
+
+fn table_from(
+   ix: &Index<'_>,
+   (shrug, name_at): (usize, isize),
+   (tableflip, tableflip_name_at): (usize, isize),
+) -> Found<BuiltinTable> {
    if name_at != tableflip_name_at {
       return Err(format!(
          "built-in command names sit at {name_at:#x} and {tableflip_name_at:#x} from their keys"
@@ -336,11 +369,8 @@ pub fn builtin_code(ix: &Index<'_>, table: &BuiltinTable) -> Found<BuiltinCode> 
          .last()
          .ok_or("getBuiltInCommands calls nothing")?,
    )?;
-   let source = ix.source("state-core/src/builtin_commands.rs");
    let collected = collect.calls();
-   let convert = source
-      .filter(|func| collected.contains(&func.start))
-      .one("built-in command convert")?;
+   let convert = ix.func(convert_of(ix, &collect).ok_or("no built-in command convert")?)?;
    let matcher = ix
       .loaders(table.table..table.table + 1)
       .filter(|func| func.start != listing.start && func.calls().contains(&convert.start))
@@ -376,11 +406,6 @@ pub fn builtin_code(ix: &Index<'_>, table: &BuiltinTable) -> Found<BuiltinCode> 
 /// which converts entries through `builtin_commands.rs`. 2498's listing carries
 /// no `getBuiltInCommands` name.
 fn listing<'ix>(ix: &'ix Index<'_>, table: &BuiltinTable) -> Found<Func<'ix>> {
-   let converts = ix
-      .source("state-core/src/builtin_commands.rs")
-      .iter()
-      .map(|func| func.start)
-      .collect::<Vec<_>>();
    let loaders = ix.loaders(table.table..table.table + 1);
    let starts = loaders.iter().map(|func| func.start).collect::<Vec<_>>();
    loaders
@@ -389,10 +414,40 @@ fn listing<'ix>(ix: &'ix Index<'_>, table: &BuiltinTable) -> Found<Func<'ix>> {
             !starts.contains(&collect)
                && ix
                   .func(collect)
-                  .is_ok_and(|collect| collect.calls().iter().any(|call| converts.contains(call)))
+                  .is_ok_and(|collect| convert_of(ix, &collect).is_some())
          })
       })
       .one("getBuiltInCommands")
+}
+
+/// The one `builtin_commands.rs` function `collect` calls, directly or, from 101321 on Windows,
+/// through a small shim.
+fn convert_of(ix: &Index<'_>, collect: &Func<'_>) -> Option<usize> {
+   let converts = ix
+      .source("state-core/src/builtin_commands.rs")
+      .iter()
+      .map(|func| func.start)
+      .collect::<Vec<_>>();
+   let calls = collect.calls();
+   let direct = calls
+      .iter()
+      .copied()
+      .filter(|call| converts.contains(call))
+      .collect::<Vec<_>>();
+   let found = if direct.is_empty() {
+      calls
+         .iter()
+         .filter_map(|&call| ix.func(call).ok().filter(|shim| shim.size() <= MAX_SHIM))
+         .flat_map(|shim| shim.calls())
+         .filter(|call| converts.contains(call))
+         .collect()
+   } else {
+      direct
+   };
+   match dedup(found).as_slice() {
+      [convert] => Some(*convert),
+      _ => None,
+   }
 }
 
 /// Where a command keeps its id: the matcher's callers load the id's pointer
@@ -531,11 +586,11 @@ fn slot_in_x8(ix: &Index<'_>, func: &Func<'_>) -> bool {
    false
 }
 
-/// The slot of `key`'s `&str` in the entry whose name is `name`, and how far
+/// The slot of `key`'s `&str` in each entry whose name is `name`, and how far
 /// the name's `&str` sits from it.
-fn builtin_entry(ix: &Index<'_>, name: &[u8], key: &[u8]) -> Option<(usize, isize)> {
+fn builtin_entry(ix: &Index<'_>, name: &[u8], key: &[u8]) -> Vec<(usize, isize)> {
    let width = ix.image.pointer_width;
-   let found = ix
+   let mut found = ix
       .image
       .find_data(key)
       .into_iter()
@@ -555,10 +610,9 @@ fn builtin_entry(ix: &Index<'_>, name: &[u8], key: &[u8]) -> Option<(usize, isiz
             .map(|offset| (slot, offset))
       })
       .collect::<Vec<_>>();
-   match found.as_slice() {
-      [one] => Some(*one),
-      _ => None,
-   }
+   found.sort_unstable();
+   found.dedup();
+   found
 }
 
 /// The command name of the entry whose key's `&str` is at `key`, if it has a
