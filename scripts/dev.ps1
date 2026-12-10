@@ -130,10 +130,11 @@ if ($Sigscan) {
    $env:CARGO_TARGET_DIR = $TargetDir
    & cargo +stable-x86_64-pc-windows-gnu build -q --release -p sigscan
    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-   # Package 2.0.2 renamed the executable; the newer one wins when both are there.
+   # Package 2.0.2 renamed the executable and Canary packages name it DiscordCanary;
+   # the newest one wins when several are there.
    # FileVersionRaw has 16-bit parts (2.0.100825 reads 2.0.35289.0), so the
    # FileVersion string decides when it parses.
-   $exe = Get-Item (Join-Path $env:LOCALAPPDATA "DiscordPhoenix\app\*") -Include Discord.exe, DiscordDevelopment.exe |
+   $exe = Get-Item (Join-Path $env:LOCALAPPDATA "DiscordPhoenix\app\*") -Include Discord.exe, DiscordDevelopment.exe, DiscordCanary.exe |
       Sort-Object {
          $parsed = $null
          $text = "$($_.VersionInfo.FileVersion)".Trim() -split '\s+' | Select-Object -First 1
@@ -211,7 +212,7 @@ if ($Change) {
       }
    }
    Write-Host "Change $Change at $($sha.Substring(0, 8))"
-   Get-Process Discord -ErrorAction SilentlyContinue |
+   Get-Process Discord, DiscordDevelopment, DiscordCanary -ErrorAction SilentlyContinue |
       Where-Object { $_.Path -like "*DiscordPhoenix*" } |
       Stop-Process -Force
    Start-Sleep -Milliseconds 500
@@ -273,7 +274,7 @@ if ($Desktop) {
          ForEach-Object { Copy-Item (Resolve-Path (Join-Path $RepoRoot "web\plugins\$($_.name).*") | Where-Object { $_.Path -match '\.(js|wasm)$' }) $pluginDir -Force }
 
       if (-not $NoLaunch) {
-         Get-Process Discord, DiscordDevelopment -ErrorAction SilentlyContinue |
+         Get-Process Discord, DiscordDevelopment, DiscordCanary -ErrorAction SilentlyContinue |
             Where-Object { $_.Path -like "*DiscordPhoenix*" } |
             Stop-Process -Force
          Start-Sleep -Milliseconds 500
