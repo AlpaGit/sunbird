@@ -1,38 +1,39 @@
 # Fork AlpaGit/sunbird (Sunbird + Discord Phoenix MCP cle en main)
 
-Ce fork public de [`sunbird-tools/sunbird`](https://github.com/sunbird-tools/sunbird) suit une organisation a deux branches pour rester facile a maintenir a jour :
+Ce fork public de [`sunbird-tools/sunbird`](https://github.com/sunbird-tools/sunbird) fournit des **releases Windows precompilees** pretes a l'emploi avec le serveur MCP universel [`AlpaGit/discord-phoenix-mcp`](https://github.com/AlpaGit/discord-phoenix-mcp) (32 tools).
 
+## Installation rapide Windows (sans Rust, sans compilation)
+
+### En 1 commande PowerShell
+```powershell
+irm https://github.com/AlpaGit/sunbird/releases/latest/download/install-sunbird-mcp.ps1 | iex
+```
+
+### Ou via le ZIP (double-clic)
+1. Telechargez **`sunbird-alpa-windows-x86_64.zip`** dans les [Releases](https://github.com/AlpaGit/sunbird/releases/latest).
+2. Decompressez-le et double-cliquez sur **`install.bat`**.
+
+L'installeur telecharge `sunbird-alpa.exe` + `phoenix-alpa.dll`, deploie `sunbird-discord-mcp.js`, configure automatiquement les **32 tools MCP** dans tous vos clients IA detectes (**Claude Code, Claude Desktop, Codex, Antigravity, Gemini CLI, Cursor, VS Code** + compatibilite `a1pa`), cree les raccourcis **Sunbird**, et lance Discord Phoenix officiel.
+
+---
+
+## Maintenance du fork (pour dev / mainteneur)
+
+Organisation a deux branches :
 - **`main`** : miroir propre de `upstream/main` (ne pas committer directement dessus).
-- **`alpa`** : branche perso qui ajoute un setup cle en main dans `alpa/` avec le serveur MCP universel [`AlpaGit/discord-phoenix-mcp`](https://github.com/AlpaGit/discord-phoenix-mcp).
+- **`alpa`** : scripts d'installation, plugin MCP et pipeline de release dans `alpa/`.
 
-## Setup cle en main (Sunbird + MCP Discord pour tous les agents IA)
+### 1. Synchroniser avec upstream
+```powershell
+.\alpa\sync-upstream.ps1 -Push
+```
 
+### 2. Compiler & tester en local (`dev-fast`)
 ```powershell
 .\alpa\build-and-deploy.ps1
 ```
 
-Ce script fait tout en une commande :
-1. Compile `phoenix-alpa.dll` + `sunbird-alpa.exe` a partir du dernier code de ce fork.
-2. Installe le plugin `alpa/plugins/sunbird-discord-mcp.js` dans Sunbird.
-3. Configure automatiquement [`discord-phoenix-mcp`](https://github.com/AlpaGit/discord-phoenix-mcp) dans tous les clients IA detectes (**Claude Code, Claude Desktop, Codex, Antigravity, Gemini CLI, Cursor, VS Code**), tout en gardant la compatibilite native `a1pa` (port `47621`).
-4. Met a jour les raccourcis **Sunbird** (Bureau + Menu Demarrer) vers `%LOCALAPPDATA%\Discord` (qui suit automatiquement les futures mises a jour Phoenix Nitro) et relance Discord.
-
-*(Ajoutez `-SkipMcp` pour deployer uniquement Sunbird sans toucher aux configs MCP.)*
-
-## Synchroniser avec upstream
-
+### 3. Publier une nouvelle GitHub Release (`--release` + `.zip` + `SHA256SUMS.txt`)
 ```powershell
-# Fast-forward `main` depuis `upstream/main` + rebase `alpa` (et push avec -Push)
-.\alpa\sync-upstream.ps1 -Push
-
-# Ou avec un merge classique
-.\alpa\sync-upstream.ps1 -Merge -Push
-```
-
-## Installer uniquement le serveur MCP (sans recompiler Sunbird)
-
-Si vous utilisez deja Sunbird officiel, lancez simplement :
-
-```bash
-npx -y github:AlpaGit/discord-phoenix-mcp --install
+.\alpa\publish-release.ps1
 ```
