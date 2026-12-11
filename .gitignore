@@ -119,3 +119,7 @@
 !web/plugins/platform-indicators/
 !web/plugins/platform-indicators/*.svg
 !web/plugins/platform-indicators/*.png
+
+!.mcp.json
+!alpa/
+!alpa/**
