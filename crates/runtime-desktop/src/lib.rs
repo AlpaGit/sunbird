@@ -1724,6 +1724,7 @@ impl Platform for Desktop {
          on_reload_all:    Some(Arc::new(phoenix_runtime::reload_all)),
          on_check_updates: Some(Arc::new(phoenix_runtime::update::check_now)),
          on_safe_restart:  Some(Arc::new(safe_mode::restart_without_plugins)),
+         show_icon:        config::load().tray_icon,
       });
       if let Some(reason) = safe_mode::reason() {
          let why = match reason {
