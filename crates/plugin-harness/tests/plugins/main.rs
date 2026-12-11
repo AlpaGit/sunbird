@@ -19,6 +19,7 @@ mod copy_user_urls;
 mod ctrl_enter_send;
 mod custom_idle;
 mod custom_sounds;
+mod custom_timestamps;
 mod dearrow;
 mod desktop_themes;
 mod disable_call_idle;

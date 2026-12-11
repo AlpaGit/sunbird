@@ -15,6 +15,7 @@ members  = [
   "ctrl-enter-send",
   "custom-idle",
   "custom-sounds",
+  "custom-timestamps",
   "dearrow",
   "desktop-themes",
   "disable-call-idle",
