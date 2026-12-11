@@ -136,6 +136,8 @@ pub struct BuiltinTable {
    /// `/shrug`'s entry, which every channel lists.
    pub shrug:   usize,
    pub names:   Vec<String>,
+   /// Other copies of the table, which 101321's name lookup reads.
+   pub copies:  Vec<usize>,
 }
 
 /// The table in `state-core/src/builtin_commands.rs`, each entry holding its
@@ -164,17 +166,20 @@ pub fn builtin_table(ix: &Index<'_>) -> Found<BuiltinTable> {
          }
       }
    }
-   let copies = tables.len();
-   if copies > 1 {
-      tables.retain(|table| listing(ix, table).is_ok());
-   }
-   match <[_; 1]>::try_from(tables) {
-      Ok([table]) => Ok(table),
-      Err(_) if copies == 0 => Err(why.unwrap_or_default()),
-      Err(tables) => {
+   let built = tables.len();
+   let (read, unread): (Vec<_>, Vec<_>) = tables
+      .into_iter()
+      .partition(|table| built == 1 || listing(ix, table).is_ok());
+   match <[_; 1]>::try_from(read) {
+      Ok([mut table]) => {
+         table.copies = unread.iter().map(|copy| copy.table).collect();
+         Ok(table)
+      },
+      Err(_) if built == 0 => Err(why.unwrap_or_default()),
+      Err(read) => {
          Err(format!(
-            "getBuiltInCommands reads {} of {copies} built-in command tables",
-            tables.len()
+            "getBuiltInCommands reads {} of {built} built-in command tables",
+            read.len()
          ))
       },
    }
@@ -260,6 +265,7 @@ fn table_from(
       key_at,
       shrug,
       names,
+      copies: Vec::new(),
    })
 }
 
@@ -1102,10 +1108,15 @@ pub fn builtin_lookup(
       .func(run.execute.func)?
       .callers()
       .one("built-in command resolver")?;
-   let end = table.table + table.count * table.stride;
+   let size = table.count * table.stride;
+   let starts = std::iter::once(table.table)
+      .chain(table.copies.iter().copied())
+      .collect::<Vec<_>>();
    let entries = |func: &Func<'_>| {
       let loaded = func.loads().into_iter().filter(|&at| {
-         (table.table..end).contains(&at) && (at - table.table).is_multiple_of(table.stride)
+         starts.iter().any(|&start| {
+            (start..start + size).contains(&at) && (at - start).is_multiple_of(table.stride)
+         })
       });
       dedup(loaded.collect()).len()
    };
@@ -1133,6 +1144,9 @@ pub fn builtin_lookup(
 const SLASH_UI: &[u8] = b"slash_ui";
 const COMMAND_USED: &[u8] = b"application_command_used";
 const USED_ARITY: usize = 6;
+/// How many of an analytics event's vtable methods may return its name.
+const EVENT_METHODS: usize = 4;
+const NAMER_SIZE: usize = 32;
 
 /// The tracker `used(ui, flag, &command, location, len, extra)` the analytics
 /// report a run built-in through. It only borrows what it takes, so a detour
@@ -1174,8 +1188,22 @@ pub fn builtin_analytics(ix: &Index<'_>, lookup: &BuiltinLookup) -> Found<Callee
       .text(COMMAND_USED)
       .into_iter()
       .collect::<std::collections::HashSet<_>>();
+   // 101321 names the event through a method of the event's vtable, which `used` loads. The
+   // method returns the name's `&str` and is a leaf Windows' unwind table leaves out.
+   let names_it = |method: usize| {
+      crate::index::op::decode_head(ix.image, ix.isa, method, method + NAMER_SIZE, 4)
+         .iter()
+         .any(|step| matches!(step.op, Op::Addr { target, .. } if names.contains(&target)))
+   };
+   let named_by = |vtable: usize| {
+      (3..3 + EVENT_METHODS).any(|slot| {
+         ix.image
+            .read_usize(vtable + slot * ix.image.pointer_width)
+            .is_some_and(|method| ix.image.is_code(method) && names_it(method))
+      })
+   };
    if !reaches(ix, used, TRACKER, 3, |func| {
-      func.loads().iter().any(|at| names.contains(at))
+      func.loads().iter().any(|&at| names.contains(&at) || named_by(at))
    }) {
       return Err(format!("{used:#x} sends no application_command_used"));
    }
