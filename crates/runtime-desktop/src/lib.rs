@@ -119,6 +119,7 @@ mod stream;
 #[cfg(all(windows, x86_desktop))]
 mod stream_source;
 mod super_reactions;
+mod timestamps;
 #[cfg(target_os = "linux")]
 mod titlebar;
 mod toolbar;
@@ -613,6 +614,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("server_list", || server_list::install(&image, &ix));
    feature("dm_list", || dm_list::install(&image, &ix));
    feature("avatar_viewer", || avatar_viewer::install(&image, &ix));
+   feature("timestamps", || timestamps::install(&image, &ix));
    #[cfg(x86_desktop)]
    feature("favorite_media", || favorite_media::install(&image, &ix));
    feature("icons", || icons::install(&image, &ix));
@@ -1571,11 +1573,17 @@ impl Platform for Desktop {
             looks::set_fonts(owner, main, mono);
             Ok(())
          },
+         Look::Timestamps(formats) => {
+            timestamps::set(id, formats.clone())
+               .then_some(())
+               .ok_or_else(|| LookError::Failed("message timestamps aren't found".to_owned()))
+         },
       }
    }
 
    fn drop_look(&self, id: u64) {
       looks::release(&looks::Owner::Wasm(id));
+      timestamps::release(id);
    }
 
    fn open_themes_folder(&self) -> Result<(), LookError> {

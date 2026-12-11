@@ -1482,6 +1482,18 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "message times",
+      families: DESKTOP,
+      run:      |ix| {
+         let row = message::message_row(ix)?;
+         let body = message::message_body(ix, row.func)?;
+         let times = message::message_times(ix, &row, &body)?;
+         hookable(ix, times.func)?;
+         Ok(format!("{times:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "settings label",
       families: DESKTOP,
       run:      |ix| {

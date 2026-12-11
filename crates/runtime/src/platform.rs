@@ -1089,12 +1089,14 @@ pub struct ThemeInfo {
    pub author:      Option<String>,
 }
 
-/// Colors or fonts a wasm plugin sets, taken back by the id it set them with.
+/// Colors, fonts or message timestamps a wasm plugin sets, taken back by the
+/// id it set them with.
 #[derive(Clone, Debug)]
 pub enum Look {
    ThemeFile(String),
    ThemeCss(String),
    Fonts { main: String, mono: String },
+   Timestamps(crate::timestamps::Timestamps),
 }
 
 /// A picker under the message box whose presses plugins take.
