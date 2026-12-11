@@ -1,5 +1,5 @@
-// @description Connects Discord Phoenix (Sunbird) to discord-phoenix-mcp (Claude Code, Codex, Antigravity, Cursor, VS Code, Claude Desktop) and optionally a1pa
-// @version 1.1.0
+// @description Full-featured bridge connecting Discord Phoenix (Sunbird) to discord-phoenix-mcp (Claude, Codex, Antigravity, Cursor, VS Code, a1pa)
+// @version 1.2.0
 // @author Alpa
 // @permissions gateway discord http
 
@@ -16,10 +16,10 @@ const settings = phoenix.settings.define({
     description: "Optional loopback port (127.0.0.1) for a1pa native discord tool (0 to disable).",
     default: 47621,
   },
-  allowSend: {
+  allowWrite: {
     type: "switch",
-    title: "Allow sending Discord messages from AI agents",
-    description: "Allows connected MCP agents and a1pa to send Discord messages via the send action.",
+    title: "Allow write actions from AI agents",
+    description: "Allows connected AI agents to send/edit/delete messages, upload files/emojis, react, pin, and update profile/status.",
     default: true,
   },
 });
@@ -35,6 +35,10 @@ const linkState = {
 function pad20(id) {
   const s = String(id || "").trim();
   return s.length >= 20 ? s : "0".repeat(20 - s.length) + s;
+}
+
+function unpad(k) {
+  return String(k || "").replace(/^0+/, "") || "0";
 }
 
 function safeJson(raw) {
@@ -122,11 +126,22 @@ function formatMessageLine(msg) {
     if (e.title) extras.push("[embed:" + e.title + (e.url ? " " + e.url : "") + "]");
     else if (e.url && content.indexOf(e.url) === -1) extras.push(e.url);
   }
+  if (msg.poll && msg.poll.question && msg.poll.question.text) {
+    extras.push("[poll:" + msg.poll.question.text + "]");
+  }
+  const stickers = Array.isArray(msg.sticker_items) ? msg.sticker_items : [];
+  for (let i = 0; i < stickers.length; i++) {
+    extras.push("[sticker:" + (stickers[i].name || stickers[i].id) + "]");
+  }
   const reactions = Array.isArray(msg.reactions) ? msg.reactions : [];
   if (reactions.length > 0) {
     const rx = reactions
-      .slice(0, 6)
-      .map((r) => ((r.emoji && r.emoji.name) || "?") + "x" + (r.count || 1))
+      .slice(0, 8)
+      .map((r) => {
+        const em = r.emoji || {};
+        const tag = em.id ? (em.name || "emoji") + ":" + em.id : em.name || "?";
+        return tag + "x" + (r.count || 1);
+      })
       .join(",");
     extras.push("[react:" + rx + "]");
   }
@@ -168,6 +183,32 @@ function splitForDiscord(text) {
   return chunks;
 }
 
+function encodeReactionEmoji(raw) {
+  const s = String(raw || "").trim();
+  // Accept "<:name:123>", "<a:name:123>", "name:123", or unicode emoji like "🔥"
+  const custom = s.match(/^<a?:([^:>]+):(\d+)>$/);
+  if (custom) return encodeURIComponent(custom[1] + ":" + custom[2]);
+  if (/^[^:\s]+:\d+$/.test(s)) return encodeURIComponent(s);
+  return encodeURIComponent(s);
+}
+
+function requireWrite() {
+  if (!settings.allowWrite) {
+    return { ok: false, error: "Write actions are disabled in Sunbird plugin settings (allowWrite=false)." };
+  }
+  return null;
+}
+
+function formatApiError(prefix, res) {
+  let detail = "";
+  try {
+    detail = String(res.text() || "").slice(0, 400);
+  } catch {
+    detail = "";
+  }
+  return prefix + " HTTP " + res.status + (detail ? ": " + detail : "");
+}
+
 async function loadUsersMap() {
   const map = {};
   try {
@@ -175,6 +216,21 @@ async function loadUsersMap() {
     for (let i = 0; i < rows.length; i++) {
       const u = safeJson(rows[i].v);
       if (u && u.id) map[u.id] = u;
+    }
+  } catch {
+    // Ignore store errors
+  }
+  return map;
+}
+
+async function loadGuildNamesMap() {
+  const map = {};
+  try {
+    const rows = await phoenix.stores.sql("SELECT CAST(v AS TEXT) AS v FROM guilds LIMIT 500");
+    for (let i = 0; i < rows.length; i++) {
+      const g = safeJson(rows[i].v);
+      const props = (g && g.properties) || g;
+      if (props && props.id && props.name) map[String(props.id)] = String(props.name);
     }
   } catch {
     // Ignore store errors
@@ -222,10 +278,19 @@ function formatDmLabel(ch, usersMap) {
   return "DM " + (ch.id || "?");
 }
 
+function formatAvatarUrl(userId, hash, animatedExt) {
+  if (!hash) return "none";
+  const ext = animatedExt && String(hash).startsWith("a_") ? "gif" : "png";
+  return "https://cdn.discordapp.com/avatars/" + userId + "/" + hash + "." + ext + "?size=512";
+}
+
 async function handleQuery(payload) {
   try {
     const action = String((payload && payload.action) || "").trim();
 
+    // -----------------------------------------------------------------------
+    // 1. Discovery & Read
+    // -----------------------------------------------------------------------
     if (action === "me") {
       const me = await phoenix.discord.me().catch(() => null);
       const selRows = await phoenix.stores.sql("SELECT CAST(v AS TEXT) AS v FROM meta WHERE k = 'selected' LIMIT 1").catch(() => []);
@@ -234,6 +299,7 @@ async function handleQuery(payload) {
         "Current user: " +
           (me ? (me.global_name || me.username) + " (@" + me.username + ", uid=" + me.id + ")" : "unknown"),
       ];
+      if (me && me.avatar) lines.push("Avatar: " + formatAvatarUrl(me.id, me.avatar, true));
 
       let guildLabel = "none (DM view)";
       if (sel && sel.guild_id) {
@@ -280,48 +346,35 @@ async function handleQuery(payload) {
       if (list.length === 0) return { ok: true, text: "No servers found." };
       return {
         ok: true,
-        text:
-          "Servers (" +
-          list.length +
-          "):\n" +
-          list.map((g) => "- guild_id=" + g.id + " | " + g.name).join("\n"),
+        text: "Servers (" + list.length + "):\n" + list.map((g) => "- guild_id=" + g.id + " | " + g.name).join("\n"),
       };
     }
 
     if (action === "dms") {
       const limit = Math.min(Math.max(1, Number(payload.limit) || 50), 150);
       const [rows, usersMap] = await Promise.all([
-        phoenix.stores.sql(
-          "SELECT CAST(v AS TEXT) AS v FROM channels WHERE k LIKE '00000000000000000000:%' LIMIT 500"
-        ),
+        phoenix.stores.sql("SELECT CAST(v AS TEXT) AS v FROM channels WHERE k LIKE '00000000000000000000:%' LIMIT 500"),
         loadUsersMap(),
       ]);
       const dms = [];
       for (let i = 0; i < rows.length; i++) {
         const c = safeJson(rows[i].v);
         if (!c || !c.id) continue;
-        dms.push({
-          id: String(c.id),
-          last: pad20(c.last_message_id || "0"),
-          label: formatDmLabel(c, usersMap),
-        });
+        dms.push({ id: String(c.id), last: pad20(c.last_message_id || "0"), label: formatDmLabel(c, usersMap) });
       }
       dms.sort((a, b) => (a.last < b.last ? 1 : a.last > b.last ? -1 : 0));
       const top = dms.slice(0, limit);
       if (top.length === 0) return { ok: true, text: "No DMs found." };
       return {
         ok: true,
-        text:
-          "Recent DMs (" +
-          top.length +
-          "):\n" +
-          top.map((d) => "- channel_id=" + d.id + " | " + d.label).join("\n"),
+        text: "Recent DMs (" + top.length + "):\n" + top.map((d) => "- channel_id=" + d.id + " | " + d.label).join("\n"),
       };
     }
 
     if (action === "channels") {
       const guildId = String(payload.guildId || "").trim();
       if (!guildId) return { ok: false, error: "Missing guildId." };
+      const includeVoice = Boolean(payload.includeVoice);
       const prefix = pad20(guildId) + ":%";
       const [gRows, cRows, tRows] = await Promise.all([
         phoenix.stores.sql("SELECT CAST(v AS TEXT) AS v FROM guilds WHERE k = ? LIMIT 1", pad20(guildId)).catch(() => []),
@@ -331,8 +384,7 @@ async function handleQuery(payload) {
 
       const topics = {};
       for (let i = 0; i < tRows.length; i++) {
-        const key = String(tRows[i].k || "");
-        const cid = key.replace(/^0+/, "") || key;
+        const cid = unpad(tRows[i].k);
         const val = safeJson(tRows[i].v);
         const topicText = typeof val === "string" ? val : (val && val.topic) || "";
         if (topicText) topics[cid] = String(topicText).slice(0, 80);
@@ -340,7 +392,12 @@ async function handleQuery(payload) {
 
       const gObj = gRows.length > 0 ? safeJson(gRows[0].v) : null;
       const gName = (gObj && gObj.properties && gObj.properties.name) || (gObj && gObj.name) || guildId;
-      const allowed = { 0: 1, 5: 1, 10: 1, 11: 1, 12: 1, 15: 1 };
+      const allowed = { 0: 1, 5: 1, 10: 1, 11: 1, 12: 1, 15: 1, 16: 1 };
+      if (includeVoice) {
+        allowed[2] = 1;
+        allowed[13] = 1;
+        allowed[4] = 1;
+      }
       const list = [];
       for (let i = 0; i < cRows.length; i++) {
         const c = safeJson(cRows[i].v);
@@ -348,10 +405,11 @@ async function handleQuery(payload) {
         list.push(c);
       }
       list.sort((a, b) => (a.position || 0) - (b.position || 0));
-      if (list.length === 0) return { ok: true, text: "No text channels found in this server." };
+      if (list.length === 0) return { ok: true, text: "No channels found in this server." };
 
+      const typeTag = { 2: "[voice] ", 4: "[category] ", 5: "[news] ", 10: "[thread] ", 11: "[thread] ", 12: "[thread] ", 13: "[stage] ", 15: "[forum] ", 16: "[media] " };
       const lines = list.map((c) => {
-        const kind = c.type === 10 || c.type === 11 || c.type === 12 ? "[thread] " : "";
+        const kind = typeTag[c.type] || "";
         const topic = topics[String(c.id)] ? " | topic: " + topics[String(c.id)] : "";
         return "- channel_id=" + c.id + " | " + kind + "#" + (c.name || c.id) + topic;
       });
@@ -405,9 +463,7 @@ async function handleQuery(payload) {
           addCandidate(uid, m.nick, "member", m.user);
         }
       } else {
-        const relRows = await phoenix.stores
-          .sql("SELECT CAST(v AS TEXT) AS v FROM relationships LIMIT 1000")
-          .catch(() => []);
+        const relRows = await phoenix.stores.sql("SELECT CAST(v AS TEXT) AS v FROM relationships LIMIT 1000").catch(() => []);
         for (let i = 0; i < relRows.length; i++) {
           const r = safeJson(relRows[i].v);
           if (r && r.type === 1 && r.id) addCandidate(String(r.id), null, "friend", null);
@@ -433,22 +489,13 @@ async function handleQuery(payload) {
       else if (payload.after) q.after = String(payload.after);
 
       const res = await phoenix.discord.get("/channels/" + encodeURIComponent(channelId) + "/messages?" + buildQuery(q));
-      if (!res.ok) {
-        return { ok: false, error: "Discord API HTTP " + res.status + ": " + res.text().slice(0, 300) };
-      }
+      if (!res.ok) return { ok: false, error: formatApiError("Discord read", res) };
       const msgs = res.json();
-      if (!Array.isArray(msgs) || msgs.length === 0) {
-        return { ok: true, text: "No messages found." };
-      }
-      msgs.sort((a, b) => {
-        const ka = pad20(a.id);
-        const kb = pad20(b.id);
-        return ka < kb ? -1 : ka > kb ? 1 : 0;
-      });
-      const lines = msgs.map(formatMessageLine);
+      if (!Array.isArray(msgs) || msgs.length === 0) return { ok: true, text: "No messages found." };
+      msgs.sort((a, b) => (pad20(a.id) < pad20(b.id) ? -1 : pad20(a.id) > pad20(b.id) ? 1 : 0));
       return {
         ok: true,
-        text: "Messages (" + msgs.length + ", channel_id=" + channelId + "):\n" + lines.join("\n"),
+        text: "Messages (" + msgs.length + ", channel_id=" + channelId + "):\n" + msgs.map(formatMessageLine).join("\n"),
       };
     }
 
@@ -467,9 +514,7 @@ async function handleQuery(payload) {
       if (payload.offset && Number(payload.offset) > 0) q.offset = Number(payload.offset);
 
       const res = await phoenix.discord.get("/guilds/" + encodeURIComponent(guildId) + "/messages/search?" + buildQuery(q));
-      if (!res.ok) {
-        return { ok: false, error: "Discord search HTTP " + res.status + ": " + res.text().slice(0, 300) };
-      }
+      if (!res.ok) return { ok: false, error: formatApiError("Discord search", res) };
       const data = res.json() || {};
       const total = Number(data.total_results || 0);
       const groups = Array.isArray(data.messages) ? data.messages : [];
@@ -483,10 +528,7 @@ async function handleQuery(payload) {
         const sorted = grp.slice().sort((a, b) => (pad20(a.id) < pad20(b.id) ? -1 : 1));
         return "--- Hit " + (idx + 1) + " [" + chLabel + "] ---\n" + sorted.map(formatMessageLine).join("\n");
       });
-      return {
-        ok: true,
-        text: "Search results: " + total + " total (showing " + blocks.length + "):\n" + blocks.join("\n"),
-      };
+      return { ok: true, text: "Search results: " + total + " total (showing " + blocks.length + "):\n" + blocks.join("\n") };
     }
 
     if (action === "search_channel") {
@@ -503,9 +545,7 @@ async function handleQuery(payload) {
       if (payload.offset && Number(payload.offset) > 0) q.offset = Number(payload.offset);
 
       const res = await phoenix.discord.get("/channels/" + encodeURIComponent(channelId) + "/messages/search?" + buildQuery(q));
-      if (!res.ok) {
-        return { ok: false, error: "Discord search HTTP " + res.status + ": " + res.text().slice(0, 300) };
-      }
+      if (!res.ok) return { ok: false, error: formatApiError("Discord search", res) };
       const data = res.json() || {};
       const total = Number(data.total_results || 0);
       const groups = Array.isArray(data.messages) ? data.messages : [];
@@ -515,36 +555,272 @@ async function handleQuery(payload) {
         const sorted = grp.slice().sort((a, b) => (pad20(a.id) < pad20(b.id) ? -1 : 1));
         return "--- Hit " + (idx + 1) + " ---\n" + sorted.map(formatMessageLine).join("\n");
       });
+      return { ok: true, text: "Search results: " + total + " total (showing " + blocks.length + "):\n" + blocks.join("\n") };
+    }
+
+    if (action === "pins") {
+      const channelId = String(payload.channelId || "").trim();
+      if (!channelId) return { ok: false, error: "Missing channelId." };
+      const res = await phoenix.discord.get("/channels/" + encodeURIComponent(channelId) + "/pins");
+      if (!res.ok) return { ok: false, error: formatApiError("Discord pins", res) };
+      const msgs = res.json();
+      if (!Array.isArray(msgs) || msgs.length === 0) return { ok: true, text: "No pinned messages in channel " + channelId + "." };
       return {
         ok: true,
-        text: "Search results: " + total + " total (showing " + blocks.length + "):\n" + blocks.join("\n"),
+        text: "Pinned messages (" + msgs.length + ", channel_id=" + channelId + "):\n" + msgs.map(formatMessageLine).join("\n"),
       };
     }
 
-    if (action === "send") {
-      if (!settings.allowSend) {
-        return { ok: false, error: "Sending messages from AI agents is disabled in Sunbird plugin settings." };
+    if (action === "user_profile") {
+      const userId = String(payload.userId || "").trim();
+      if (!userId) return { ok: false, error: "Missing userId." };
+      const q = { with_mutual_guilds: "true", with_mutual_friends_count: "true" };
+      if (payload.guildId) q.guild_id = String(payload.guildId).trim();
+      const res = await phoenix.discord.get("/users/" + encodeURIComponent(userId) + "/profile?" + buildQuery(q));
+      if (!res.ok) return { ok: false, error: formatApiError("Discord user profile", res) };
+      const d = res.json() || {};
+      const u = d.user || {};
+      const prof = d.user_profile || {};
+      const lines = [
+        "User: " + (u.global_name || u.username || userId) + " (@" + (u.username || "?") + ", uid=" + (u.id || userId) + ")",
+        "Avatar: " + formatAvatarUrl(u.id || userId, u.avatar, true),
+      ];
+      if (prof.pronouns) lines.push("Pronouns: " + prof.pronouns);
+      if (prof.bio) lines.push("Bio: " + String(prof.bio).replace(/\n/g, " / "));
+      if (d.premium_since) lines.push("Nitro since: " + d.premium_since);
+      if (d.guild_member) {
+        const gm = d.guild_member;
+        if (gm.nick) lines.push("Server nick: " + gm.nick);
+        if (gm.joined_at) lines.push("Joined server: " + gm.joined_at);
+        if (Array.isArray(gm.roles) && gm.roles.length > 0) lines.push("Role IDs: " + gm.roles.join(", "));
       }
+      if (Array.isArray(d.mutual_guilds) && d.mutual_guilds.length > 0) {
+        const gNames = await loadGuildNamesMap();
+        lines.push(
+          "Mutual servers (" +
+            d.mutual_guilds.length +
+            "): " +
+            d.mutual_guilds
+              .slice(0, 15)
+              .map((mg) => (gNames[mg.id] ? gNames[mg.id] + " (" + mg.id + ")" : mg.id))
+              .join(", ")
+        );
+      }
+      if (Array.isArray(d.connected_accounts) && d.connected_accounts.length > 0) {
+        lines.push(
+          "Connections: " +
+            d.connected_accounts.map((c) => c.type + ":" + c.name).join(", ")
+        );
+      }
+      return { ok: true, text: lines.join("\n") };
+    }
+
+    if (action === "guild_info") {
+      const guildId = String(payload.guildId || "").trim();
+      if (!guildId) return { ok: false, error: "Missing guildId." };
+      const [gRes, rRes] = await Promise.all([
+        phoenix.discord.get("/guilds/" + encodeURIComponent(guildId) + "?with_counts=true"),
+        phoenix.discord.get("/guilds/" + encodeURIComponent(guildId) + "/roles"),
+      ]);
+      if (!gRes.ok) return { ok: false, error: formatApiError("Discord guild info", gRes) };
+      const g = gRes.json() || {};
+      const roles = rRes.ok ? rRes.json() || [] : [];
+      const lines = [
+        "Server: " + (g.name || guildId) + " (guild_id=" + guildId + ")",
+        "Owner ID: " + (g.owner_id || "?"),
+      ];
+      if (g.description) lines.push("Description: " + g.description);
+      if (g.approximate_member_count != null) {
+        lines.push(
+          "Members: ~" + g.approximate_member_count + " (online: ~" + (g.approximate_presence_count || 0) + ")"
+        );
+      }
+      if (g.premium_tier != null) {
+        lines.push("Boost tier: " + g.premium_tier + " (" + (g.premium_subscription_count || 0) + " boosts)");
+      }
+      if (g.icon) {
+        const ext = String(g.icon).startsWith("a_") ? "gif" : "png";
+        lines.push("Icon: https://cdn.discordapp.com/icons/" + guildId + "/" + g.icon + "." + ext + "?size=512");
+      }
+      if (Array.isArray(roles) && roles.length > 0) {
+        roles.sort((a, b) => (b.position || 0) - (a.position || 0));
+        lines.push(
+          "Roles (" +
+            roles.length +
+            "):\n" +
+            roles
+              .slice(0, 60)
+              .map((r) => "- role_id=" + r.id + " | " + r.name + (r.color ? " (#" + r.color.toString(16).padStart(6, "0") + ")" : ""))
+              .join("\n")
+        );
+      }
+      return { ok: true, text: lines.join("\n") };
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. Emojis & Stickers
+    // -----------------------------------------------------------------------
+    if (action === "emojis") {
+      const guildId = String(payload.guildId || "").trim();
+      const needle = String(payload.query || "").trim().toLowerCase();
+      const limit = Math.min(Math.max(1, Number(payload.limit) || 100), 300);
+      const refresh = Boolean(payload.refresh);
+
+      const guildNames = await loadGuildNamesMap();
+      const out = [];
+
+      if (guildId && refresh) {
+        const res = await phoenix.discord.get("/guilds/" + encodeURIComponent(guildId) + "/emojis");
+        if (!res.ok) return { ok: false, error: formatApiError("Discord emojis", res) };
+        const arr = res.json() || [];
+        for (let i = 0; i < arr.length; i++) {
+          const e = arr[i];
+          if (!e || !e.id) continue;
+          const hay = ((e.name || "") + " " + e.id).toLowerCase();
+          if (needle && hay.indexOf(needle) === -1) continue;
+          const syntax = (e.animated ? "<a:" : "<:") + e.name + ":" + e.id + ">";
+          out.push("- " + syntax + " | name=" + e.name + " | id=" + e.id + (e.animated ? " [animated]" : ""));
+          if (out.length >= limit) break;
+        }
+        if (out.length === 0) return { ok: true, text: "No custom emojis found." };
+        return { ok: true, text: "Emojis in " + (guildNames[guildId] || guildId) + " (" + out.length + "):\n" + out.join("\n") };
+      }
+
+      const rows = guildId
+        ? await phoenix.stores.sql("SELECT k, CAST(v AS TEXT) AS v FROM guild_emojis WHERE k = ? LIMIT 1", pad20(guildId)).catch(() => [])
+        : await phoenix.stores.sql("SELECT k, CAST(v AS TEXT) AS v FROM guild_emojis LIMIT 500").catch(() => []);
+
+      for (let i = 0; i < rows.length; i++) {
+        const gid = unpad(rows[i].k);
+        const gLabel = guildNames[gid] || gid;
+        const arr = safeJson(rows[i].v);
+        if (!Array.isArray(arr)) continue;
+        for (let j = 0; j < arr.length; j++) {
+          const e = arr[j];
+          if (!e || !e.id || e.available === false) continue;
+          const hay = ((e.name || "") + " " + e.id + " " + gLabel).toLowerCase();
+          if (needle && hay.indexOf(needle) === -1) continue;
+          const syntax = (e.animated ? "<a:" : "<:") + e.name + ":" + e.id + ">";
+          out.push("- " + syntax + " | reaction=" + e.name + ":" + e.id + " | server=" + gLabel + " (" + gid + ")");
+          if (out.length >= limit) break;
+        }
+        if (out.length >= limit) break;
+      }
+
+      if (out.length === 0) {
+        return { ok: true, text: needle ? 'No custom emojis matching "' + payload.query + '".' : "No custom emojis found." };
+      }
+      return { ok: true, text: "Available custom emojis (" + out.length + "):\n" + out.join("\n") };
+    }
+
+    if (action === "create_emoji") {
+      const blocked = requireWrite();
+      if (blocked) return blocked;
+      const guildId = String(payload.guildId || "").trim();
+      const name = String(payload.name || "").trim();
+      const image = String(payload.imageDataUri || "").trim();
+      if (!guildId) return { ok: false, error: "Missing guildId." };
+      if (!name) return { ok: false, error: "Missing emoji name." };
+      if (!image) return { ok: false, error: "Missing image data URI." };
+
+      const body = { name: name, image: image };
+      if (Array.isArray(payload.roles) && payload.roles.length > 0) body.roles = payload.roles;
+      const res = await phoenix.discord.post("/guilds/" + encodeURIComponent(guildId) + "/emojis", body);
+      if (!res.ok) return { ok: false, error: formatApiError("Discord create emoji", res) };
+      const e = res.json() || {};
+      const syntax = (e.animated ? "<a:" : "<:") + (e.name || name) + ":" + (e.id || "?") + ">";
+      return { ok: true, text: "Created emoji " + syntax + " (emoji_id=" + (e.id || "?") + ", guild_id=" + guildId + ")." };
+    }
+
+    if (action === "delete_emoji") {
+      const blocked = requireWrite();
+      if (blocked) return blocked;
+      const guildId = String(payload.guildId || "").trim();
+      const emojiId = String(payload.emojiId || "").trim();
+      if (!guildId || !emojiId) return { ok: false, error: "Missing guildId or emojiId." };
+      const res = await phoenix.discord.delete("/guilds/" + encodeURIComponent(guildId) + "/emojis/" + encodeURIComponent(emojiId));
+      if (!res.ok) return { ok: false, error: formatApiError("Discord delete emoji", res) };
+      return { ok: true, text: "Deleted emoji " + emojiId + " from guild " + guildId + "." };
+    }
+
+    if (action === "stickers") {
+      const guildId = String(payload.guildId || "").trim();
+      const needle = String(payload.query || "").trim().toLowerCase();
+      const limit = Math.min(Math.max(1, Number(payload.limit) || 80), 200);
+      const guildNames = await loadGuildNamesMap();
+      const rows = guildId
+        ? await phoenix.stores.sql("SELECT k, CAST(v AS TEXT) AS v FROM guild_stickers WHERE k = ? LIMIT 1", pad20(guildId)).catch(() => [])
+        : await phoenix.stores.sql("SELECT k, CAST(v AS TEXT) AS v FROM guild_stickers LIMIT 500").catch(() => []);
+
+      const out = [];
+      for (let i = 0; i < rows.length; i++) {
+        const gid = unpad(rows[i].k);
+        const gLabel = guildNames[gid] || gid;
+        const arr = safeJson(rows[i].v);
+        if (!Array.isArray(arr)) continue;
+        for (let j = 0; j < arr.length; j++) {
+          const s = arr[j];
+          if (!s || !s.id || s.available === false) continue;
+          const hay = ((s.name || "") + " " + (s.tags || "") + " " + (s.description || "") + " " + gLabel).toLowerCase();
+          if (needle && hay.indexOf(needle) === -1) continue;
+          out.push(
+            "- sticker_id=" +
+              s.id +
+              " | " +
+              s.name +
+              (s.tags ? " (tags: " + s.tags + ")" : "") +
+              " | server=" +
+              gLabel
+          );
+          if (out.length >= limit) break;
+        }
+        if (out.length >= limit) break;
+      }
+      if (out.length === 0) return { ok: true, text: "No custom stickers found." };
+      return { ok: true, text: "Available stickers (" + out.length + "):\n" + out.join("\n") };
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. Messaging, Attachments, Reactions, Pins, Polls, Threads
+    // -----------------------------------------------------------------------
+    if (action === "request_upload_urls") {
+      const blocked = requireWrite();
+      if (blocked) return blocked;
+      const channelId = String(payload.channelId || "").trim();
+      const files = Array.isArray(payload.files) ? payload.files : [];
+      if (!channelId || files.length === 0) return { ok: false, error: "Missing channelId or files." };
+      const res = await phoenix.discord.post("/channels/" + encodeURIComponent(channelId) + "/attachments", { files: files });
+      if (!res.ok) return { ok: false, error: formatApiError("Discord attachment upload request", res) };
+      return { ok: true, text: res.text() };
+    }
+
+    if (action === "send") {
+      const blocked = requireWrite();
+      if (blocked) return blocked;
       const channelId = String(payload.channelId || "").trim();
       const content = String(payload.content || "").trim();
       const replyTo = String(payload.replyTo || "").trim();
-      if (!channelId) return { ok: false, error: "Missing channelId." };
-      if (!content) return { ok: false, error: "Missing content." };
+      const attachments = Array.isArray(payload.attachments) ? payload.attachments : [];
+      const stickerIds = Array.isArray(payload.stickerIds) ? payload.stickerIds : [];
+      const suppressEmbeds = Boolean(payload.suppressEmbeds);
 
-      const chunks = splitForDiscord(content);
+      if (!channelId) return { ok: false, error: "Missing channelId." };
+      if (!content && attachments.length === 0 && stickerIds.length === 0) {
+        return { ok: false, error: "Provide content, attachments, or sticker_ids." };
+      }
+
+      const chunks = content ? splitForDiscord(content) : [""];
       const sentIds = [];
       for (let i = 0; i < chunks.length; i++) {
-        const body = { content: chunks[i] };
-        if (i === 0 && replyTo) {
-          body.message_reference = { message_id: replyTo };
-        }
+        const body = {};
+        if (chunks[i]) body.content = chunks[i];
+        if (i === 0 && replyTo) body.message_reference = { message_id: replyTo };
+        if (i === 0 && attachments.length > 0) body.attachments = attachments;
+        if (i === 0 && stickerIds.length > 0) body.sticker_ids = stickerIds;
+        if (suppressEmbeds) body.flags = 4;
+
         const res = await phoenix.discord.post("/channels/" + encodeURIComponent(channelId) + "/messages", body);
-        if (!res.ok) {
-          return {
-            ok: false,
-            error: "Discord send HTTP " + res.status + ": " + res.text().slice(0, 300),
-          };
-        }
+        if (!res.ok) return { ok: false, error: formatApiError("Discord send", res) };
         const sent = safeJson(res.text());
         if (sent && sent.id) sentIds.push(String(sent.id));
         if (i + 1 < chunks.length) await phoenix.sleep(400);
@@ -556,9 +832,317 @@ async function handleQuery(payload) {
           chunks.length +
           " message(s) to channel_id=" +
           channelId +
+          (attachments.length ? " with " + attachments.length + " attachment(s)" : "") +
           (sentIds.length ? " (id=" + sentIds.join(",") + ")" : "") +
           ".",
       };
+    }
+
+    if (action === "edit_message") {
+      const blocked = requireWrite();
+      if (blocked) return blocked;
+      const channelId = String(payload.channelId || "").trim();
+      const messageId = String(payload.messageId || "").trim();
+      const content = String(payload.content || "");
+      if (!channelId || !messageId) return { ok: false, error: "Missing channelId or messageId." };
+      const res = await phoenix.discord.patch(
+        "/channels/" + encodeURIComponent(channelId) + "/messages/" + encodeURIComponent(messageId),
+        { content: content }
+      );
+      if (!res.ok) return { ok: false, error: formatApiError("Discord edit message", res) };
+      return { ok: true, text: "Edited message id=" + messageId + " in channel_id=" + channelId + "." };
+    }
+
+    if (action === "delete_message") {
+      const blocked = requireWrite();
+      if (blocked) return blocked;
+      const channelId = String(payload.channelId || "").trim();
+      const messageId = String(payload.messageId || "").trim();
+      if (!channelId || !messageId) return { ok: false, error: "Missing channelId or messageId." };
+      const res = await phoenix.discord.delete(
+        "/channels/" + encodeURIComponent(channelId) + "/messages/" + encodeURIComponent(messageId)
+      );
+      if (!res.ok) return { ok: false, error: formatApiError("Discord delete message", res) };
+      return { ok: true, text: "Deleted message id=" + messageId + " from channel_id=" + channelId + "." };
+    }
+
+    if (action === "react") {
+      const channelId = String(payload.channelId || "").trim();
+      const messageId = String(payload.messageId || "").trim();
+      const emoji = String(payload.emoji || "").trim();
+      const mode = String(payload.mode || "add").trim().toLowerCase();
+      const burst = Boolean(payload.burst);
+      if (!channelId || !messageId || !emoji) return { ok: false, error: "Missing channelId, messageId, or emoji." };
+
+      const enc = encodeReactionEmoji(emoji);
+      const basePath = "/channels/" + encodeURIComponent(channelId) + "/messages/" + encodeURIComponent(messageId) + "/reactions/" + enc;
+
+      if (mode === "list") {
+        const typeParam = burst ? "?type=1&limit=50" : "?limit=50";
+        const res = await phoenix.discord.get(basePath + typeParam);
+        if (!res.ok) return { ok: false, error: formatApiError("Discord list reactions", res) };
+        const users = res.json() || [];
+        if (!Array.isArray(users) || users.length === 0) return { ok: true, text: "No users reacted with " + emoji + "." };
+        return {
+          ok: true,
+          text:
+            "Users who reacted with " +
+            emoji +
+            " (" +
+            users.length +
+            "):\n" +
+            users.map((u) => "- uid=" + u.id + " | " + (u.global_name || u.username) + " (@" + u.username + ")").join("\n"),
+        };
+      }
+
+      const blocked = requireWrite();
+      if (blocked) return blocked;
+      const q = burst ? "?type=1" : "";
+      if (mode === "remove") {
+        const res = await phoenix.discord.delete(basePath + "/@me" + q);
+        if (!res.ok) return { ok: false, error: formatApiError("Discord remove reaction", res) };
+        return { ok: true, text: "Removed reaction " + emoji + " from message " + messageId + "." };
+      }
+      const res = await phoenix.discord.put(basePath + "/@me" + q);
+      if (!res.ok) return { ok: false, error: formatApiError("Discord add reaction", res) };
+      return { ok: true, text: "Added " + (burst ? "super-" : "") + "reaction " + emoji + " to message " + messageId + "." };
+    }
+
+    if (action === "pin_message") {
+      const blocked = requireWrite();
+      if (blocked) return blocked;
+      const channelId = String(payload.channelId || "").trim();
+      const messageId = String(payload.messageId || "").trim();
+      const unpin = Boolean(payload.unpin);
+      if (!channelId || !messageId) return { ok: false, error: "Missing channelId or messageId." };
+      const p = "/channels/" + encodeURIComponent(channelId) + "/pins/" + encodeURIComponent(messageId);
+      const res = unpin ? await phoenix.discord.delete(p) : await phoenix.discord.put(p);
+      if (!res.ok) return { ok: false, error: formatApiError(unpin ? "Discord unpin" : "Discord pin", res) };
+      return { ok: true, text: (unpin ? "Unpinned" : "Pinned") + " message " + messageId + " in channel " + channelId + "." };
+    }
+
+    if (action === "send_poll") {
+      const blocked = requireWrite();
+      if (blocked) return blocked;
+      const channelId = String(payload.channelId || "").trim();
+      const question = String(payload.question || "").trim();
+      const rawAnswers = Array.isArray(payload.answers) ? payload.answers : [];
+      if (!channelId || !question || rawAnswers.length < 2) {
+        return { ok: false, error: "Provide channelId, question, and at least 2 answers." };
+      }
+      const duration = Math.min(Math.max(1, Number(payload.durationHours) || 24), 768);
+      const answers = rawAnswers.slice(0, 10).map((ans) => {
+        if (typeof ans === "string") return { poll_media: { text: ans } };
+        const media = { text: String(ans.text || "") };
+        if (ans.emoji) {
+          const custom = String(ans.emoji).match(/^<a?:([^:>]+):(\d+)>$/);
+          if (custom) media.emoji = { name: custom[1], id: custom[2] };
+          else if (/^[^:\s]+:\d+$/.test(String(ans.emoji))) {
+            const parts = String(ans.emoji).split(":");
+            media.emoji = { name: parts[0], id: parts[1] };
+          } else {
+            media.emoji = { name: String(ans.emoji) };
+          }
+        }
+        return { poll_media: media };
+      });
+      const body = {
+        poll: {
+          question: { text: question },
+          answers: answers,
+          duration: duration,
+          allow_multiselect: Boolean(payload.allowMultiselect),
+          layout_type: 1,
+        },
+      };
+      if (payload.content) body.content = String(payload.content);
+      const res = await phoenix.discord.post("/channels/" + encodeURIComponent(channelId) + "/messages", body);
+      if (!res.ok) return { ok: false, error: formatApiError("Discord send poll", res) };
+      const sent = safeJson(res.text());
+      return { ok: true, text: "Created poll in channel_id=" + channelId + (sent && sent.id ? " (message_id=" + sent.id + ")" : "") + "." };
+    }
+
+    if (action === "create_thread") {
+      const blocked = requireWrite();
+      if (blocked) return blocked;
+      const channelId = String(payload.channelId || "").trim();
+      const name = String(payload.name || "").trim();
+      const messageId = String(payload.messageId || "").trim();
+      if (!channelId || !name) return { ok: false, error: "Missing channelId or thread name." };
+
+      const duration = Number(payload.autoArchiveDuration) || 1440;
+      let res;
+      if (messageId) {
+        res = await phoenix.discord.post(
+          "/channels/" + encodeURIComponent(channelId) + "/messages/" + encodeURIComponent(messageId) + "/threads",
+          { name: name.slice(0, 100), auto_archive_duration: duration }
+        );
+      } else {
+        const body = {
+          name: name.slice(0, 100),
+          auto_archive_duration: duration,
+          type: payload.isPrivate ? 12 : 11,
+        };
+        if (payload.initialMessage) body.message = { content: String(payload.initialMessage) };
+        res = await phoenix.discord.post("/channels/" + encodeURIComponent(channelId) + "/threads", body);
+      }
+      if (!res.ok) return { ok: false, error: formatApiError("Discord create thread", res) };
+      const t = res.json() || {};
+      return { ok: true, text: "Created thread #" + (t.name || name) + " (channel_id=" + (t.id || "?") + ")." };
+    }
+
+    if (action === "open_dm") {
+      const userId = String(payload.userId || "").trim();
+      if (!userId) return { ok: false, error: "Missing userId." };
+      const res = await phoenix.discord.post("/users/@me/channels", { recipients: [userId] });
+      if (!res.ok) return { ok: false, error: formatApiError("Discord open DM", res) };
+      const ch = res.json() || {};
+      return { ok: true, text: "DM channel ready: channel_id=" + (ch.id || "?") + " (recipient uid=" + userId + ")." };
+    }
+
+    if (action === "typing") {
+      const channelId = String(payload.channelId || "").trim();
+      if (!channelId) return { ok: false, error: "Missing channelId." };
+      const res = await phoenix.discord.post("/channels/" + encodeURIComponent(channelId) + "/typing", {});
+      if (!res.ok) return { ok: false, error: formatApiError("Discord typing", res) };
+      return { ok: true, text: "Triggered typing indicator in channel_id=" + channelId + "." };
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. Profile, Avatar, Banner, Nickname & Status
+    // -----------------------------------------------------------------------
+    if (action === "update_profile") {
+      const blocked = requireWrite();
+      if (blocked) return blocked;
+      const guildId = String(payload.guildId || "").trim();
+      const updated = [];
+
+      if (guildId) {
+        const body = {};
+        if (payload.nickname !== undefined) body.nick = payload.nickname;
+        if (payload.avatarDataUri !== undefined) body.avatar = payload.avatarDataUri;
+        if (payload.bannerDataUri !== undefined) body.banner = payload.bannerDataUri;
+        if (payload.bio !== undefined) body.bio = payload.bio;
+        if (Object.keys(body).length === 0) {
+          return { ok: false, error: "Provide at least one field to update (nickname, avatar, banner, bio)." };
+        }
+        const res = await phoenix.discord.patch("/guilds/" + encodeURIComponent(guildId) + "/members/@me", body);
+        if (!res.ok) return { ok: false, error: formatApiError("Discord server profile update", res) };
+        return { ok: true, text: "Updated server profile in guild_id=" + guildId + " (" + Object.keys(body).join(", ") + ")." };
+      }
+
+      // Global user fields (PATCH /users/@me)
+      const userBody = {};
+      if (payload.globalName !== undefined) userBody.global_name = payload.globalName;
+      if (payload.avatarDataUri !== undefined) userBody.avatar = payload.avatarDataUri;
+      if (payload.bannerDataUri !== undefined) userBody.banner = payload.bannerDataUri;
+      if (payload.accentColor !== undefined) userBody.accent_color = payload.accentColor;
+
+      if (Object.keys(userBody).length > 0) {
+        const res = await phoenix.discord.patch("/users/@me", userBody);
+        if (!res.ok) return { ok: false, error: formatApiError("Discord profile update (/users/@me)", res) };
+        updated.push.apply(updated, Object.keys(userBody));
+      }
+
+      // Global profile metadata (PATCH /users/@me/profile)
+      const profileBody = {};
+      if (payload.bio !== undefined) profileBody.bio = payload.bio;
+      if (payload.pronouns !== undefined) profileBody.pronouns = payload.pronouns;
+      if (Object.keys(profileBody).length > 0) {
+        const res = await phoenix.discord.patch("/users/@me/profile", profileBody);
+        if (!res.ok) return { ok: false, error: formatApiError("Discord profile update (/users/@me/profile)", res) };
+        updated.push.apply(updated, Object.keys(profileBody));
+      }
+
+      if (updated.length === 0) {
+        return { ok: false, error: "Provide at least one field to update (avatar, banner, global_name, bio, pronouns, accent_color)." };
+      }
+      return { ok: true, text: "Updated global Discord profile (" + updated.join(", ") + ")." };
+    }
+
+    if (action === "set_status") {
+      const blocked = requireWrite();
+      if (blocked) return blocked;
+      const body = {};
+      if (payload.status) body.status = String(payload.status);
+      if (payload.clearCustomStatus) {
+        body.custom_status = null;
+      } else if (payload.text !== undefined || payload.emojiName !== undefined || payload.emojiId !== undefined) {
+        body.custom_status = {
+          text: payload.text || null,
+          emoji_name: payload.emojiName || null,
+          emoji_id: payload.emojiId || null,
+          expires_at: payload.expiresAt || null,
+        };
+      }
+      if (Object.keys(body).length === 0) {
+        return { ok: false, error: "Provide status (online/idle/dnd/invisible), text, emoji, or clear_custom_status." };
+      }
+      const res = await phoenix.discord.patch("/users/@me/settings", body);
+      if (!res.ok) return { ok: false, error: formatApiError("Discord set status", res) };
+      return { ok: true, text: "Updated Discord status (" + Object.keys(body).join(", ") + ")." };
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. Server Management (Roles, Invites, Channels)
+    // -----------------------------------------------------------------------
+    if (action === "manage_role") {
+      const blocked = requireWrite();
+      if (blocked) return blocked;
+      const guildId = String(payload.guildId || "").trim();
+      const userId = String(payload.userId || "").trim();
+      const roleId = String(payload.roleId || "").trim();
+      const remove = Boolean(payload.remove);
+      if (!guildId || !userId || !roleId) return { ok: false, error: "Missing guildId, userId, or roleId." };
+      const p =
+        "/guilds/" +
+        encodeURIComponent(guildId) +
+        "/members/" +
+        encodeURIComponent(userId) +
+        "/roles/" +
+        encodeURIComponent(roleId);
+      const res = remove ? await phoenix.discord.delete(p) : await phoenix.discord.put(p);
+      if (!res.ok) return { ok: false, error: formatApiError("Discord manage role", res) };
+      return {
+        ok: true,
+        text: (remove ? "Removed" : "Added") + " role " + roleId + " for user " + userId + " in guild " + guildId + ".",
+      };
+    }
+
+    if (action === "create_invite") {
+      const blocked = requireWrite();
+      if (blocked) return blocked;
+      const channelId = String(payload.channelId || "").trim();
+      if (!channelId) return { ok: false, error: "Missing channelId." };
+      const body = {
+        max_age: payload.maxAge != null ? Number(payload.maxAge) : 86400,
+        max_uses: payload.maxUses != null ? Number(payload.maxUses) : 0,
+        temporary: Boolean(payload.temporary),
+      };
+      const res = await phoenix.discord.post("/channels/" + encodeURIComponent(channelId) + "/invites", body);
+      if (!res.ok) return { ok: false, error: formatApiError("Discord create invite", res) };
+      const inv = res.json() || {};
+      return { ok: true, text: "Created invite: https://discord.gg/" + (inv.code || "?") + " (channel_id=" + channelId + ")." };
+    }
+
+    if (action === "create_channel") {
+      const blocked = requireWrite();
+      if (blocked) return blocked;
+      const guildId = String(payload.guildId || "").trim();
+      const name = String(payload.name || "").trim();
+      if (!guildId || !name) return { ok: false, error: "Missing guildId or channel name." };
+      const kindMap = { text: 0, voice: 2, category: 4, news: 5, stage: 13, forum: 15 };
+      const body = {
+        name: name,
+        type: kindMap[String(payload.kind || "text").toLowerCase()] ?? 0,
+      };
+      if (payload.topic) body.topic = String(payload.topic);
+      if (payload.parentId) body.parent_id = String(payload.parentId);
+      if (payload.nsfw !== undefined) body.nsfw = Boolean(payload.nsfw);
+      const res = await phoenix.discord.post("/guilds/" + encodeURIComponent(guildId) + "/channels", body);
+      if (!res.ok) return { ok: false, error: formatApiError("Discord create channel", res) };
+      const c = res.json() || {};
+      return { ok: true, text: "Created channel #" + (c.name || name) + " (channel_id=" + (c.id || "?") + ", guild_id=" + guildId + ")." };
     }
 
     return { ok: false, error: "Unsupported action: " + action };
@@ -623,12 +1207,12 @@ function formatLinkStatus(label, st) {
 
 function replyStatus(ctx) {
   ctx.reply(
-    "[discord-mcp] " +
+    "[discord-mcp v1.2] " +
       formatLinkStatus("MCP Hub", linkState.mcp) +
       " | " +
       formatLinkStatus("a1pa", linkState.a1pa) +
-      " | send: " +
-      (settings.allowSend ? "enabled" : "disabled")
+      " | write: " +
+      (settings.allowWrite ? "enabled" : "disabled")
   );
 }
 
@@ -652,6 +1236,8 @@ phoenix.onUnload(() => {
   stopped = true;
 });
 
-phoenix.log.info("discord-mcp plugin loaded (MCP:" + (settings.mcpPort || 47622) + ", a1pa:" + (settings.a1paPort || 47621) + ")");
+phoenix.log.info(
+  "discord-mcp v1.2.0 loaded (MCP:" + (settings.mcpPort || 47622) + ", a1pa:" + (settings.a1paPort || 47621) + ")"
+);
 pollLoop("mcp", () => settings.mcpPort);
 pollLoop("a1pa", () => settings.a1paPort);
