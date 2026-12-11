@@ -166,6 +166,35 @@ pub fn builtin_table(ix: &Index<'_>) -> Found<BuiltinTable> {
          }
       }
    }
+   // arm64 loads a copy's start once and walks it, so a copy no code loads entry by entry takes
+   // the layout of the one that is.
+   if let Some(first) = tables.first().cloned()
+      && let Ok(name_at) = isize::try_from(first.name_at)
+      && let Ok(key_at) = isize::try_from(first.key_at)
+   {
+      for &(key, _) in &shrugs {
+         let Some(shrug) = key.checked_sub(first.key_at) else {
+            continue;
+         };
+         let Some(table) = shrug.checked_sub(first.shrug - first.table) else {
+            continue;
+         };
+         let names = (0..first.count)
+            .map(|at| {
+               builtin_name(ix, table + first.key_at + at * first.stride, name_at - key_at)
+            })
+            .collect::<Option<Vec<_>>>();
+         if tables.iter().all(|known| known.table != table)
+            && names.as_ref() == Some(&first.names)
+         {
+            tables.push(BuiltinTable {
+               table,
+               shrug,
+               ..first.clone()
+            });
+         }
+      }
+   }
    let built = tables.len();
    let (read, unread): (Vec<_>, Vec<_>) = tables
       .into_iter()
