@@ -29,6 +29,17 @@ $llvmBin = "$env:USERPROFILE\scoop\apps\llvm\current\bin"
 if (Test-Path $llvmBin) { $env:PATH = "$llvmBin;$env:PATH" }
 $env:CARGO_TARGET_DIR = $TargetDir
 
+# Fix git symlink checked out as text file on Windows in cargo's sunhook checkout
+Get-ChildItem "$env:USERPROFILE\.cargo\git\checkouts\sunhook-*\*\rust\sunhook-sys\shadowhook" -ErrorAction SilentlyContinue | ForEach-Object {
+    if (-not $_.PSIsContainer) {
+        $target = Join-Path (Split-Path (Split-Path $_.DirectoryName -Parent) -Parent) "shadowhook"
+        if (Test-Path $target) {
+            Remove-Item $_.FullName -Force
+            New-Item -ItemType Junction -Path $_.FullName -Target $target | Out-Null
+        }
+    }
+}
+
 Push-Location $RepoRoot
 try {
     $cargoArgs = @()
