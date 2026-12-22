@@ -37,6 +37,17 @@ try {
         if (Test-Path $llvmBin) { $env:PATH = "$llvmBin;$env:PATH" }
         $env:CARGO_TARGET_DIR = $TargetDir
 
+        # Fix git symlink checked out as text file on Windows in cargo's sunhook checkout
+        Get-ChildItem "$env:USERPROFILE\.cargo\git\checkouts\sunhook-*\*\rust\sunhook-sys\shadowhook" -ErrorAction SilentlyContinue | ForEach-Object {
+            if (-not $_.PSIsContainer) {
+                $target = Join-Path (Split-Path (Split-Path $_.DirectoryName -Parent) -Parent) "shadowhook"
+                if (Test-Path $target) {
+                    Remove-Item $_.FullName -Force
+                    New-Item -ItemType Junction -Path $_.FullName -Target $target | Out-Null
+                }
+            }
+        }
+
         $cargoArgs = @()
         if ($ToolchainArg) { $cargoArgs += $ToolchainArg }
         $cargoArgs += @("build", "--release", "-p", "phoenix-loader", "-p", "phoenix-inject")
@@ -86,10 +97,11 @@ try {
     }
     Set-Content -Path $sumsAsset -Value ($sums -join "`n") -Encoding Ascii
 
+    $sunbirdVer = ((Get-Content (Join-Path $RepoRoot "Cargo.toml") | Select-String '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value)
     $notes = @"
-## Sunbird (Alpa Edition) + Discord Phoenix MCP (32 tools)
+## Sunbird $sunbirdVer (Alpa Edition) + Discord Phoenix MCP (32 tools)
 
-Prebuilt Windows x86_64 release of [`AlpaGit/sunbird`](https://github.com/AlpaGit/sunbird) (synced with upstream ``$upstreamSha``, supporting official Nitro Discord Phoenix ``2.0.101321+``) bundled with [`discord-phoenix-mcp`](https://github.com/AlpaGit/discord-phoenix-mcp) (32 MCP tools for Claude Code, Claude Desktop, Codex, Antigravity, Gemini CLI, Cursor, VS Code & ``a1pa``).
+Prebuilt Windows x86_64 release of [`AlpaGit/sunbird`](https://github.com/AlpaGit/sunbird) (Sunbird ``$sunbirdVer``, synced with upstream ``$upstreamSha``, supporting the latest official Nitro Discord Phoenix builds) bundled with [`discord-phoenix-mcp`](https://github.com/AlpaGit/discord-phoenix-mcp) (32 MCP tools for Claude Code, Claude Desktop, Codex, Antigravity, Gemini CLI, Cursor, VS Code & ``a1pa``).
 
 ### Install in 1 command (PowerShell)
 
