@@ -1,11 +1,7 @@
 <#
 .SYNOPSIS
-Synchronise le fork AlpaGit/sunbird avec sunbird-tools/sunbird sans conflits.
-
-.DESCRIPTION
-1. Recupere upstream/main (sunbird-tools/sunbird)
-2. Met a jour la branche locale `main` en fast-forward et la pousse sur `origin/main`
-3. Rebase (ou merge avec -Merge) la branche `alpa` sur `main`
+Synchronise le fork AlpaGit/sunbird avec sunbird-tools/sunbird sans conflits
+(y compris si upstream/main fait un force-update).
 #>
 [CmdletBinding()]
 param(
@@ -32,26 +28,41 @@ try {
     git fetch upstream main
 
     $prevBranch = (git rev-parse --abbrev-ref HEAD).Trim()
+    $oldMain = (git rev-parse main).Trim()
 
-    Write-Host "Fast-forwarding main to upstream/main..." -ForegroundColor Cyan
+    git merge-base --is-ancestor main upstream/main 2>$null
+    $isAncestor = ($LASTEXITCODE -eq 0)
+
+    Write-Host "Updating main to upstream/main..." -ForegroundColor Cyan
     git checkout main
-    git merge --ff-only upstream/main
+    if ($isAncestor) {
+        git merge --ff-only upstream/main
+    } else {
+        Write-Host "upstream/main history was rewritten; resetting main cleanly..." -ForegroundColor Yellow
+        git reset --hard upstream/main
+    }
 
     if ($Push) {
         Write-Host "Pushing origin/main..." -ForegroundColor Cyan
-        git push origin main
+        if ($isAncestor) {
+            git push origin main
+        } else {
+            git push --force-with-lease origin main
+        }
     }
 
     Write-Host "Updating branch alpa from main..." -ForegroundColor Cyan
     git checkout alpa
-    if ($Merge) {
+    if ($Merge -and $isAncestor) {
         git merge main
-    } else {
+    } elseif ($isAncestor) {
         git rebase main
+    } else {
+        git rebase --onto main $oldMain alpa
     }
 
     if ($Push) {
-        if ($Merge) {
+        if ($Merge -and $isAncestor) {
             git push origin alpa
         } else {
             git push --force-with-lease origin alpa
