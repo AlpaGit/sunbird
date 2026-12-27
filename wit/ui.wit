@@ -736,13 +736,11 @@ interface ui {
    /// them. `none` on phones and macOS.
    keys-held: func() -> option<held-keys>;
    toast: func(text: string);
-   /// A banner inside Discord naming the plugin, or a system notification where Discord shows
-   /// none. It closes after a few seconds unless `sticky`.
+   /// Kept for existing plugins. New code can use `notifications.notify`.
    notify: func(title: string, body: option<string>, sticky: bool);
    /// How a banner's picture is cut.
    enum picture-shape { circle, square }
-   /// `notify` with the `https` picture at `url` on the banner's left, like an avatar or a server
-   /// icon, when the plugin may load images from its host. Phones show the banner without it.
+   /// Kept for existing plugins. New code can set `picture` in `notifications.notify`.
    notify-picture: func(title: string, body: option<string>, sticky: bool, url: string, shape: picture-shape);
    copy: func(text: string);
    open-url: func(url: string) -> result<_, ui-error>;
@@ -756,6 +754,33 @@ interface ui {
    /// key Discord has no text for, on phones, and when Discord's UI thread is busy for half a
    /// second, which it always is while it waits on the plugin: ask from an async handler.
    discord-texts: func(asked: list<tuple<string, string>>) -> list<string>;
+}
+
+interface notifications {
+   use ui.{picture-shape};
+
+   /// An avatar or server icon on the left of a desktop banner.
+   record picture {
+      /// An HTTPS image the plugin may load.
+      url: string,
+      shape: picture-shape,
+   }
+
+   /// In Rust, leave out any fields with `..Default::default()`.
+   record notify-options {
+      body: option<string>,
+      /// Keep the banner until dismissed. By default it closes after a few seconds.
+      sticky: bool,
+      picture: option<picture>,
+      /// Open a Discord page such as `discord://-/quest-home` or a permitted URL.
+      /// Click Open on desktop or tap the banner on phones. The link stops working
+      /// when the plugin stops.
+      link: option<string>,
+   }
+
+   /// Shows a banner inside Discord. A refused picture or link leaves the rest visible.
+   /// Where banners are unavailable, a system notification shows only the title and body.
+   notify: func(title: string, options: notify-options);
 }
 
 /// Keys pressed in any app, not only while Discord is focused. Needs the `global-shortcuts` grant.

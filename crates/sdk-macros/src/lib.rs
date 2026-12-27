@@ -1262,6 +1262,18 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
       #json_traits
       #named_endpoints
 
+      /// A temporary banner with just a title.
+      impl Default for #imports::notifications::NotifyOptions {
+         fn default() -> Self {
+            Self {
+               body: None,
+               sticky: false,
+               picture: None,
+               link: None,
+            }
+         }
+      }
+
       /// An optional text option without choices, bounds or suggestions, to
       /// fill in with `..Default::default()`.
       impl Default for #imports::commands::CommandOption {

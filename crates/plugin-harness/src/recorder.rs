@@ -29,7 +29,7 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_runtime::{
-   BannerPicture,
+   Banner,
    ButtonSpec,
    ChoiceSpec,
    CommandRefusal,
@@ -98,7 +98,10 @@ use rquickjs::{
 
 use crate::{
    RawRequest,
-   app::Api,
+   app::{
+      self,
+      Api,
+   },
    discord::Discord,
 };
 
@@ -145,8 +148,8 @@ struct State {
    composed: Vec<String>,
    /// Unsent drafts survive closing their message boxes.
    drafts:   BTreeMap<u64, String>,
-   /// The banners the plugins showed, as title and body.
-   banners:  Vec<(String, String)>,
+   /// The banners the plugins showed.
+   banners:  Vec<app::Banner>,
    /// The themes and fonts the plugins have on.
    looks:    Vec<(u64, Look)>,
    sounds:   Vec<(u64, String, SoundSource)>,
@@ -579,7 +582,7 @@ impl Recorder {
       self.with(|state| state.looks.iter().map(|(_, look)| look.clone()).collect())
    }
 
-   pub fn banners(&self) -> Vec<(String, String)> {
+   pub fn banners(&self) -> Vec<app::Banner> {
       self.with(|state| state.banners.clone())
    }
 
@@ -1019,17 +1022,18 @@ impl Platform for Recorder {
       record("notify".to_owned());
    }
 
-   fn banner(
-      &self,
-      plugin: &str,
-      title: &str,
-      body: Option<&str>,
-      _sticky: bool,
-      _picture: Option<BannerPicture<'_>>,
-   ) {
-      record(format!("banner {plugin:?} {title:?} {body:?}"));
-      let banner = (title.to_owned(), body.unwrap_or_default().to_owned());
-      self.with(|state| state.banners.push(banner));
+   fn banner(&self, plugin: &str, banner: Banner<'_>) {
+      let Banner {
+         title, body, link, ..
+      } = banner;
+      let link = link.map(|link| link.url);
+      record(format!("banner {plugin:?} {title:?} {body:?} {link:?}"));
+      let shown = app::Banner {
+         title: title.to_owned(),
+         body:  body.unwrap_or_default().to_owned(),
+         link:  link.map(str::to_owned),
+      };
+      self.with(|state| state.banners.push(shown));
    }
 
    fn action_added(&self, action: &WasmAction) -> Result<(), UiRefusal> {

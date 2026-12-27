@@ -2008,14 +2008,14 @@ impl Platform for Desktop {
       phoenix_ui_desktop::toast(message);
    }
 
-   fn banner(
-      &self,
-      plugin: &str,
-      title: &str,
-      body: Option<&str>,
-      sticky: bool,
-      picture: Option<phoenix_runtime::BannerPicture<'_>>,
-   ) {
+   fn banner(&self, plugin: &str, banner: phoenix_runtime::Banner<'_>) {
+      let phoenix_runtime::Banner {
+         title,
+         body,
+         sticky,
+         picture,
+         link,
+      } = banner;
       let shown = notices::show(notices::Notice {
          source:    plugin.to_owned(),
          title:     title.to_owned(),
@@ -2029,11 +2029,29 @@ impl Platform for Desktop {
                round: picture.round,
             }
          }),
-         actions:   Vec::new(),
+         actions:   link
+            .map(|link| {
+               let url = link.url.to_owned();
+               notices::NoticeAction {
+                  session: Some(link.session),
+                  ..notices::NoticeAction::new("Open", true, move || {
+                     if let Err(err) = open_url(&url) {
+                        log::warn!("open a notice's link: {err}");
+                        phoenix_ui_desktop::toast("Could not open the link");
+                     }
+                  })
+               }
+            })
+            .into_iter()
+            .collect(),
       });
       if shown.is_none() {
          phoenix_ui_desktop::notify(title, body);
       }
+   }
+
+   fn forget_banner_links(&self, session: u64) {
+      notices::remove_links(session);
    }
 
    fn notify(&self, notice: Notice<'_>) {

@@ -223,6 +223,8 @@ pub enum Job {
    FlushBanners,
    /// Dismiss in-app notification banner `id` if still visible.
    DismissBanner(u32),
+   /// Take the links of the closed wasm session off its banners.
+   ForgetBannerLinks(u64),
    /// User tapped in-app notification banner `id`.
    BannerPressed(u32),
    /// Mount a raw JS-built subtree onto `parent` (or `mirror.root()` when
@@ -305,6 +307,7 @@ pub fn try_queue(job: Job) -> bool {
 
 /// Runs `job`'s plugin calls, then returns the ops it leaves for the screen.
 /// The engine and the patch state are never held together.
+#[expect(clippy::too_many_lines, reason = "one arm per job")]
 pub fn run(job: Job) -> Vec<Op> {
    match job {
       Job::Refresh(target) => patches().refreshed(target),
@@ -392,6 +395,10 @@ pub fn run(job: Job) -> Vec<Op> {
       Job::ShowBanner(spec) => patches().show_banner(spec),
       Job::FlushBanners => patches().flush_banners(),
       Job::DismissBanner(id) => banners::dismiss(id),
+      Job::ForgetBannerLinks(session) => {
+         patches().forget_links(session);
+         Vec::new()
+      },
       Job::BannerPressed(id) => banners::pressed(id),
       Job::Mount {
          id,

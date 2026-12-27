@@ -1300,6 +1300,29 @@ pub enum Notice<'a> {
    PluginsUpdated(&'a [String]),
 }
 
+/// A plugin's banner.
+#[derive(Clone, Copy, Debug)]
+pub struct Banner<'a> {
+   pub title:   &'a str,
+   pub body:    Option<&'a str>,
+   /// Stays until it is closed, else a few seconds.
+   pub sticky:  bool,
+   /// Drawn on its left where the platform draws one.
+   pub picture: Option<BannerPicture<'a>>,
+   /// What a press on the banner opens.
+   pub link:    Option<BannerLink<'a>>,
+}
+
+/// A link on a plugin's banner.
+#[derive(Clone, Copy, Debug)]
+pub struct BannerLink<'a> {
+   /// A URL the plugin may open.
+   pub url:     &'a str,
+   /// The running copy of the plugin that showed the banner, for
+   /// [`Platform::forget_banner_links`].
+   pub session: u64,
+}
+
 /// A picture on a plugin's banner, like an avatar or a server icon.
 #[derive(Clone, Copy, Debug)]
 pub struct BannerPicture<'a> {
@@ -1537,17 +1560,12 @@ pub trait Platform: Sync {
 
    fn notify(&self, notice: Notice<'_>);
 
-   /// Shows plugin `plugin`'s banner, closing it after a few seconds unless
-   /// `sticky`, with `picture` on its left where the platform draws one.
-   fn banner(
-      &self,
-      _plugin: &str,
-      _title: &str,
-      _body: Option<&str>,
-      _sticky: bool,
-      _picture: Option<BannerPicture<'_>>,
-   ) {
-   }
+   /// Shows plugin `plugin`'s banner.
+   fn banner(&self, _plugin: &str, _banner: Banner<'_>) {}
+
+   /// Takes the [`BannerLink`]s of `session`, a running copy of a wasm plugin
+   /// that has stopped, off its banners. The banners stay to be read.
+   fn forget_banner_links(&self, _session: u64) {}
 
    /// The Discord build this runs in, as `web/discord.json` and the site's
    /// `discord_loaders` name it, when the platform reads one.

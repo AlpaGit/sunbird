@@ -118,6 +118,11 @@ impl Guest {
 impl Drop for Guest {
    fn drop(&mut self) {
       self.cancel_pending();
+      if let Some(owner) = self.banner_owner
+         && let Some(platform) = crate::platform()
+      {
+         platform.forget_banner_links(owner);
+      }
    }
 }
 

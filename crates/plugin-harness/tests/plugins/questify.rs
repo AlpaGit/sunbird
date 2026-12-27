@@ -98,6 +98,7 @@ scenario!(announces_a_quest_that_is_new_since_the_last_look, |app| {
    assert_eq!(app.banners(), [Banner {
       title: "New quest".to_owned(),
       body:  "Watch a Trailer: 700 Orbs".to_owned(),
+      link:  Some("discord://-/quest-home".to_owned()),
    }]);
 });
 
@@ -112,6 +113,7 @@ scenario!(announces_a_quest_once_it_is_ready_to_claim, |app| {
    assert_eq!(app.banners(), [Banner {
       title: "Quest ready to claim".to_owned(),
       body:  "Play Chess: Chess Decoration".to_owned(),
+      link:  Some("discord://-/quest-home".to_owned()),
    }]);
 });
 

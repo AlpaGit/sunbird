@@ -87,6 +87,8 @@ pub const YOUTUBE_EMBED_ADS: &str = if cfg!(target_os = "android") {
 
 pub use platform::{
    Align,
+   Banner,
+   BannerLink,
    BannerPicture,
    ButtonSpec,
    ButtonStyle,

@@ -798,10 +798,12 @@ pub enum Read {
 }
 
 /// A banner a plugin showed.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Banner {
    pub title: String,
    pub body:  String,
+   /// What a press on it opens.
+   pub link:  Option<String>,
 }
 
 /// Something the client tells Discord by itself, with no message sent.
@@ -1836,11 +1838,7 @@ impl App {
    /// The banners the plugin showed, oldest first.
    #[must_use]
    pub fn banners(&self) -> Vec<Banner> {
-      RECORDER
-         .banners()
-         .into_iter()
-         .map(|(title, body)| Banner { title, body })
-         .collect()
+      RECORDER.banners()
    }
 
    /// Whether `report`, which the client sends by itself, reaches Discord.

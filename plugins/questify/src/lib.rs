@@ -14,8 +14,11 @@ use sunbird::plugin::{
    entities::Body,
    host::current_user,
    json::Value,
+   notifications::{
+      NotifyOptions,
+      notify,
+   },
    storage,
-   ui::notify,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Choice)]
@@ -104,7 +107,11 @@ fn banner(new: &[(String, String)], ready: &[(String, String)]) {
          names.join(", ")
       },
    };
-   notify(&title, Some(&body), false);
+   notify(&title, &NotifyOptions {
+      body: Some(body),
+      link: Some("discord://-/quest-home".to_owned()),
+      ..Default::default()
+   });
 }
 
 fn announce(quests: &[Value], me: u64) {
@@ -154,7 +161,8 @@ struct Questify;
    settings: Options,
    grants: [discord_write],
    description: "Notifies you of new and finished quests, and hides the ones you don't want",
-   version: "0.1.0",
+   version: "0.2.0",
+   min_sunbird: "2027.01.01.2249",
    author: "Glitxh, based on Equicord's Questify by Etorix",
 )]
 impl Plugin for Questify {

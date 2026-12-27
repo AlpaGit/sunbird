@@ -48,6 +48,9 @@ use wasmtime::component::{
 };
 
 use crate::{
+   Banner,
+   BannerLink,
+   BannerPicture,
    ButtonSpec,
    Choice,
    Chosen,
@@ -111,6 +114,10 @@ use crate::{
             log as guest_log,
             messages,
             native,
+            notifications::{
+               self,
+               NotifyOptions,
+            },
             links,
             rewrite,
             settings,
@@ -4205,9 +4212,12 @@ impl ui::Host for Guest {
    }
 
    fn notify(&mut self, title: String, body: Option<String>, sticky: bool) {
-      if let Some(platform) = crate::platform() {
-         platform.banner(&self.plugin.name, &title, body.as_deref(), sticky, None);
-      }
+      notifications::Host::notify(self, title, NotifyOptions {
+         body,
+         sticky,
+         picture: None,
+         link: None,
+      });
    }
 
    fn notify_picture(
@@ -4218,22 +4228,12 @@ impl ui::Host for Guest {
       url: String,
       shape: ui::PictureShape,
    ) {
-      let picture = if url.starts_with("https://") && self.plugin.permissions.image(&url) {
-         Some(crate::platform::BannerPicture {
-            url:   &url,
-            round: matches!(shape, ui::PictureShape::Circle),
-         })
-      } else {
-         log::warn!(
-            "[{}] notify: no picture from {}",
-            self.plugin.name,
-            url_host(&url).as_deref().unwrap_or("that URL")
-         );
-         None
-      };
-      if let Some(platform) = crate::platform() {
-         platform.banner(&self.plugin.name, &title, body.as_deref(), sticky, picture);
-      }
+      notifications::Host::notify(self, title, NotifyOptions {
+         body,
+         sticky,
+         picture: Some(notifications::Picture { url, shape }),
+         link: None,
+      });
    }
 
    fn copy(&mut self, text: String) {
@@ -4273,6 +4273,50 @@ impl ui::Host for Guest {
          Some(platform) => platform.discord_texts(&asked),
          None => asked.into_iter().map(|(_, english)| english).collect(),
       }
+   }
+}
+
+impl notifications::Host for Guest {
+   fn notify(&mut self, title: String, options: NotifyOptions) {
+      let Some(platform) = crate::platform() else {
+         return;
+      };
+      let permissions = &self.plugin.permissions;
+      let refused = |what, url| {
+         log::warn!(
+            "[{}] notify: no {what} from {}",
+            self.plugin.name,
+            url_host(url).as_deref().unwrap_or("that URL")
+         );
+      };
+      let picture = options.picture.as_ref().and_then(|picture| {
+         let url = picture.url.as_str();
+         if !url.starts_with("https://") || !permissions.image(url) {
+            refused("picture", url);
+            return None;
+         }
+         Some(BannerPicture {
+            url,
+            round: matches!(picture.shape, ui::PictureShape::Circle),
+         })
+      });
+      let link = options.link.as_deref().and_then(|url| {
+         if !permissions.link(url) {
+            refused("link", url);
+            return None;
+         }
+         Some(BannerLink {
+            url,
+            session: *self.banner_owner.get_or_insert_with(next_id),
+         })
+      });
+      platform.banner(&self.plugin.name, Banner {
+         title: &title,
+         body: options.body.as_deref(),
+         sticky: options.sticky,
+         picture,
+         link,
+      });
    }
 }
 

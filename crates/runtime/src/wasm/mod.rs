@@ -180,6 +180,7 @@ const GRANTED: &[(&str, Option<Permission>)] = &[
    ("secrets", None),
    ("settings", None),
    ("ui", None),
+   ("notifications", None),
    ("tweaks", None),
    ("appearance", None),
    ("sounds", None),
@@ -210,6 +211,8 @@ pub struct Guest {
    plugin:   Arc<Shared>,
    /// The session that owns this store, which registrations hold.
    session:  Weak<Session>,
+   /// Each run owns only the links it showed.
+   banner_owner: Option<u64>,
    /// A fresh allocation per session. Taken before the stopping handler runs.
    secret_owner: Option<Arc<str>>,
    table:    ResourceTable,
@@ -933,6 +936,7 @@ impl Host {
       let guest = Guest {
          plugin:   Arc::clone(&plugin.shared),
          session:  Arc::downgrade(&session),
+         banner_owner: None,
          secret_owner: Some(crate::secrets::owner(crate::update::Format::Wasm, &plugin.shared.name)),
          table:    ResourceTable::new(),
          applying: Vec::new(),

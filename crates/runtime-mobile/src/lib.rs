@@ -290,22 +290,24 @@ impl Platform for Mobile {
       let _ = picker::toast(message);
    }
 
-   fn banner(
-      &self,
-      _plugin: &str,
-      title: &str,
-      body: Option<&str>,
-      sticky: bool,
-      _picture: Option<phoenix_runtime::BannerPicture<'_>>,
-   ) {
+   fn banner(&self, _plugin: &str, banner: phoenix_runtime::Banner<'_>) {
       patches::banners::show_banner(
-         title.to_owned(),
-         body.map(str::to_owned),
+         banner.title.to_owned(),
+         banner.body.map(str::to_owned),
          None,
          None,
-         if sticky { 0 } else { 5000 },
-         patches::banners::BannerAction::None,
+         if banner.sticky { 0 } else { 5000 },
+         banner.link.map_or(BannerAction::None, |link| {
+            BannerAction::OpenLink {
+               session: link.session,
+               url:     link.url.to_owned(),
+            }
+         }),
       );
+   }
+
+   fn forget_banner_links(&self, session: u64) {
+      patches::banners::forget_links(session);
    }
 
    fn here(&self) -> Here {
