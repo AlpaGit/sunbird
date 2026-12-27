@@ -186,6 +186,8 @@ struct MenuSymbols {
    label_offset:      Option<usize>,
    /// Without it, plugin submenus show their items inline.
    submenu:           Option<SubmenuLayout>,
+   /// `drop_in_place` of an item. Without it, Discord's rows can't be hidden.
+   item_drop:         Option<usize>,
 }
 
 // SAFETY: function pointers and plain struct offsets into `Discord.exe`.
@@ -283,6 +285,17 @@ pub fn supports(target: MenuTarget) -> bool {
       #[cfg(not(x86_desktop))]
       MenuTarget::MessageToolbar | MenuTarget::EditBox => false,
    }
+}
+
+/// Whether this build's menus can be read and have the drop a hidden row needs.
+pub fn can_hide_rows() -> bool {
+   MENU_SYMS
+      .get()
+      .is_some_and(|syms| syms.label_offset.is_some() && syms.item_drop.is_some())
+      && ROWS_ITEMS
+         .iter()
+         .filter_map(OnceLock::get)
+         .all(|rows| rows.label_offset.is_some() && rows.dropper().is_some())
 }
 
 /// Whether at least one of the non-message context menus was hooked.
@@ -385,13 +398,25 @@ pub fn toolbar_secondary() -> bool {
    TOOLBAR_SECONDARY.load(Ordering::Acquire)
 }
 
-/// How many rows a menu of this kind would draw.
+/// How many plugin rows and [`RowEdit`]s a menu of this kind has.
 pub fn active(kind: MenuTarget) -> usize {
    ACTIVE_COUNT[slot(kind)].load(Ordering::Acquire)
 }
 static ACTIONS: LazyLock<RwLock<Vec<ActionMeta>>> = LazyLock::new(|| RwLock::new(Vec::new()));
 static JS_ACTIONS: RwLock<Vec<ActionMeta>> = RwLock::new(Vec::new());
 static WASM_ACTIONS: RwLock<Vec<ActionMeta>> = RwLock::new(Vec::new());
+static ROW_EDITS: RwLock<Vec<RowEdit>> = RwLock::new(Vec::new());
+
+/// One of Discord's own rows a plugin moves or hides.
+#[derive(Clone, Copy)]
+pub struct RowEdit {
+   pub id:   u64,
+   pub kind: MenuTarget,
+   /// The row, as the place before it.
+   pub row:  RowPlace,
+   /// Where it goes, `None` to hide it.
+   pub to:   Option<RowPlace>,
+}
 
 /// Maps an opaque click token stored inside `RcInner::action_id` to the
 /// `(action_id, message_id, channel_id)` to invoke when the user clicks it.
@@ -538,6 +563,26 @@ pub fn wasm_placed(action: u64, place: RowPlace) {
    merge();
 }
 
+pub fn edit_row(edit: RowEdit) {
+   ROW_EDITS
+      .write()
+      .unwrap_or_else(PoisonError::into_inner)
+      .push(edit);
+   merge();
+}
+
+/// Undoes edit `id`, `false` when there is none.
+pub fn restore_row(id: u64) -> bool {
+   let mut edits = ROW_EDITS.write().unwrap_or_else(PoisonError::into_inner);
+   let Some(at) = edits.iter().position(|edit| edit.id == id) else {
+      return false;
+   };
+   edits.remove(at);
+   drop(edits);
+   merge();
+   true
+}
+
 /// Wasm profile tab `tab` as a row that opens it for the message's author.
 pub fn tab_added(tab: &WasmTab) {
    static NEXT: AtomicU64 = AtomicU64::new(1 << 56);
@@ -590,7 +635,7 @@ pub fn wasm_removed(action: u64) {
    merge();
 }
 
-/// Rebuilds the menu's snapshot from both engines' actions.
+/// Rebuilds the menu's snapshot from both engines' actions and the row edits.
 fn merge() {
    let mut items = [&JS_ACTIONS, &WASM_ACTIONS]
       .iter()
@@ -603,6 +648,9 @@ fn merge() {
    for item in &items {
       counts[slot(item.kind)] += 1;
       secondary |= item.kind == MenuTarget::MessageToolbar && item.parent.is_some();
+   }
+   for edit in &*ROW_EDITS.read().unwrap_or_else(PoisonError::into_inner) {
+      counts[slot(edit.kind)] += 1;
    }
    let len = items.len();
    if let Ok(mut guard) = ACTIONS.write() {
@@ -1031,6 +1079,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          id_offset:         None,
          label_offset:      None,
          submenu:           submenu(ix),
+         item_drop:         item_drop(ix),
       }
    };
    let syms = MenuSymbols {
@@ -1924,6 +1973,8 @@ fn menu_actions(target: Target) -> (Vec<ActionMeta>, Vec<ActionMeta>) {
 trait Rows {
    fn size(&self) -> usize;
    fn pusher(&self) -> VecPusher;
+   /// `drop_in_place` of an item.
+   fn dropper(&self) -> Option<usize>;
    /// The first word of a separator, `None` when it doesn't decode.
    fn separator(&self) -> Option<u64>;
    /// Where `item`, no separator, holds its label.
@@ -1939,7 +1990,7 @@ trait Rows {
    }
 
    fn label(&self, item: &[u8]) -> Option<String> {
-      if self.is_separator(item) {
+      if self.is_separator(item) || item.starts_with(&HIDDEN) {
          return None;
       }
       let at = self.label_at(item)?;
@@ -1960,6 +2011,10 @@ impl Rows for MenuSymbols {
 
    fn pusher(&self) -> VecPusher {
       self.vec_push
+   }
+
+   fn dropper(&self) -> Option<usize> {
+      self.item_drop
    }
 
    fn separator(&self) -> Option<u64> {
@@ -1996,6 +2051,10 @@ impl Rows for ItemRows {
       unsafe { VecPusher::new(self.menu.push) }
    }
 
+   fn dropper(&self) -> Option<usize> {
+      self.menu.style.drop
+   }
+
    fn separator(&self) -> Option<u64> {
       self.menu.style.separator
    }
@@ -2019,12 +2078,40 @@ impl Rows for ItemRows {
 /// Past any label of Discord's.
 const LABEL_MAX: usize = 256;
 
-/// Adds `target`'s plugin rows to the menu `vec`, each where it asked to be.
-/// The rest go last, under a separator of their own.
+/// The first word of a row already dropped, until [`tidy`] takes it out. Plugin
+/// rows can still go by its place. No item's tag.
+const HIDDEN: [u8; 8] = [0xFF; 8];
+
+/// Edits Discord's rows in the menu `vec` as plugins asked and adds `target`'s
+/// plugin rows, each where it asked to be. The rest go last, under a separator
+/// of their own.
 fn add_rows(menu: &impl Rows, vec: *mut RawMenuVec, target: Target) {
    let (actions, visible) = menu_actions(target);
-   if visible.is_empty() {
+   let mut edits = ROW_EDITS
+      .read()
+      .unwrap_or_else(PoisonError::into_inner)
+      .clone();
+   edits.retain(|edit| edit.kind == target.kind());
+   if visible.is_empty() && edits.is_empty() {
       return;
+   }
+   let size = menu.size();
+   // SAFETY: `vec` is the live `Vec` of the menu's items, plain values `size`
+   // bytes apart that Rust moves by copying, and nothing is pushed while this
+   // is in use.
+   let items =
+      unsafe { std::slice::from_raw_parts_mut((*vec).ptr.cast::<u8>(), (*vec).len * size) };
+   for edit in &edits {
+      if let Some(to) = edit.to
+         && let Some(from) = position(menu, items, edit.row)
+         && let Some(to) = position(menu, items, to)
+      {
+         if from < to {
+            items[from * size..to * size].rotate_left(size);
+         } else {
+            items[to * size..(from + 1) * size].rotate_right(size);
+         }
+      }
    }
    if matches!(target, Target::Guild(_) | Target::Folder(_)) {
       ITEM_IDS.lock().unwrap_or_else(PoisonError::into_inner).begin(target, &actions);
@@ -2054,12 +2141,23 @@ fn add_rows(menu: &impl Rows, vec: *mut RawMenuVec, target: Target) {
             .filter_map(|child| menu.item(child, target))
             .collect::<Vec<_>>()
       };
-      // SAFETY: `vec` is the live `Vec` of the menu's items, untouched so far.
-      let items =
-         unsafe { std::slice::from_raw_parts((*vec).ptr.cast::<u8>(), (*vec).len * menu.size()) };
       match action.place.and_then(|place| position(menu, items, place)) {
          Some(at) => placed.push((at, rows)),
          None => rest.extend(rows),
+      }
+   }
+
+   if let Some(drop) = menu.dropper() {
+      // SAFETY: `sigs` found it as what Discord drops one of these items with.
+      let drop = unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*mut u8)>(drop) };
+      for edit in edits.iter().filter(|edit| edit.to.is_none()) {
+         while let Some(at) = position(menu, items, edit.row) {
+            let item = &mut items[at * size..][..size];
+            // SAFETY: a whole live item, which `HIDDEN` keeps from being read
+            // or dropped as one again.
+            unsafe { drop(item.as_mut_ptr()) };
+            item[..HIDDEN.len()].copy_from_slice(&HIDDEN);
+         }
       }
    }
 
@@ -2084,12 +2182,37 @@ fn add_rows(menu: &impl Rows, vec: *mut RawMenuVec, target: Target) {
          add(row);
          // SAFETY: the items are plain values `size` bytes apart that Rust
          // moves by copying, and `at` was in the menu before it grew.
-         let items = unsafe {
-            std::slice::from_raw_parts_mut((*vec).ptr.cast::<u8>(), (*vec).len * menu.size())
-         };
-         items[at * menu.size()..].rotate_right(menu.size());
+         let items =
+            unsafe { std::slice::from_raw_parts_mut((*vec).ptr.cast::<u8>(), (*vec).len * size) };
+         items[at * size..].rotate_right(size);
       }
    }
+   if !edits.is_empty() {
+      // SAFETY: as above, and what `tidy` leaves out has nothing to drop.
+      unsafe {
+         let items = std::slice::from_raw_parts_mut((*vec).ptr.cast::<u8>(), (*vec).len * size);
+         (*vec).len = tidy(menu, items);
+      }
+   }
+}
+
+/// Takes out the [`HIDDEN`] rows and the separators with no row above or below
+/// them, and answers how many items are left.
+fn tidy(menu: &impl Rows, items: &mut [u8]) -> usize {
+   let size = menu.size();
+   let mut kept = 0;
+   let mut after_separator = true;
+   for at in (0..items.len()).step_by(size) {
+      let item = &items[at..at + size];
+      let separator = menu.is_separator(item);
+      if item.starts_with(&HIDDEN) || separator && after_separator {
+         continue;
+      }
+      after_separator = separator;
+      items.copy_within(at..at + size, kept * size);
+      kept += 1;
+   }
+   kept.saturating_sub(after_separator.into())
 }
 
 /// Where in `items` a row placed at `place` goes, `None` when the menu lacks
@@ -2142,7 +2265,7 @@ const fn label(key: &'static str, hash: u64, english: &'static str) -> Label {
    Label { key, hash, english }
 }
 
-/// Discord's rows by the names `action.place` takes. Few have an id, so they
+/// Discord's rows by the names plugins give them. Few have an id, so they
 /// are told apart by label.
 const ROWS: &[(&str, &[Label])] = &[
    ("mark-read", &[
@@ -2223,6 +2346,17 @@ const ROWS: &[(&str, &[Label])] = &[
       label("DELETE_MESSAGE", 0xEE89_F2BF_0F2A_03C7, "Delete Message"),
       label("DELETE_FOLDER", 0x6AB4_EF83_2317_6B52, "Delete Folder"),
    ]),
+   ("call", &[label(
+      "START_A_CALL",
+      0x8A85_C0AD_90FE_E365,
+      "Start a Call",
+   )]),
+   ("apps", &[label("APPS", 0x7277_1540_44E4_783C, "Apps")]),
+   ("boost", &[label(
+      "PREMIUM_GUILD_HEADER_DROPDOWN_NITRO_SERVER_SUBSCRIBE",
+      0x7B57_5DE2_6E15_9154,
+      "Server Boost",
+   )]),
 ];
 
 impl Label {
@@ -2448,6 +2582,14 @@ fn action_item(syms: &MenuSymbols, action: &ActionMeta, target: Target) -> Optio
    item.put(at.on_click, rc_ptr);
    item.put(at.on_click + 8, &raw const MENU_ACTION_VTBL);
    Some(finish_item(syms, item, at.props, action))
+}
+
+fn item_drop(ix: &crate::located::LazyIndex<'_>) -> Option<usize> {
+   crate::located::TARGET_MENUS
+      .get(ix)
+      .and_then(|menus| menus.item_drop)
+      .inspect_err(|err| log::warn!("desktop context menu: {err}, Discord's rows can't be hidden"))
+      .ok()
 }
 
 /// The layout plugin submenus copy, with [`SUBMENU_VTBL`] set up for it.
@@ -2763,6 +2905,7 @@ mod arm64 {
             id_offset:         None,
             label_offset:      None,
             submenu:           super::submenu(ix),
+            item_drop:         super::item_drop(ix),
          }
       };
       syms.id_offset = super::inline_id_offset(&syms);
@@ -2987,6 +3130,84 @@ mod tests {
       assert!(secondary_click(42, target, std::slice::from_ref(&child)).is_none());
       child.kind = MenuTarget::Message;
       assert!(secondary_click(42, target, &[child]).is_none());
+   }
+
+   #[test]
+   fn discords_rows_move_and_hide_until_every_plugin_lets_go() {
+      const SIZE: usize = 8 + size_of::<SharedString>();
+      static DROPS: AtomicUsize = AtomicUsize::new(0);
+      unsafe extern "C" fn drop_item(_: *mut u8) {
+         DROPS.fetch_add(1, Ordering::Relaxed);
+      }
+
+      let menu = ItemRows {
+         menu:         ItemMenu {
+            size:       SIZE,
+            push:       phoenix_sigs::locate::vec_push::VecPush::Function {
+               push: 0,
+               size: SIZE,
+            },
+            new:        0,
+            text:       0,
+            select:     0,
+            action_tag: 0,
+            style:      ItemStyle {
+               separator: Some(4),
+               drop: Some(drop_item as *const () as usize),
+               ..ItemStyle::default()
+            },
+         },
+         label_offset: Some(8),
+         icons:        false,
+      };
+      let drawn = || {
+         let mut items = Vec::new();
+         for label in ["Mark As Read", "-", "Start a Call", "-", "Apps", "Roles"] {
+            let mut item = RawMenuItem::zeroed();
+            item.put(0, if label == "-" { 4_u64 } else { 2 });
+            item.put(8, SharedString::from_static(label));
+            items.extend_from_slice(&item.bytes()[..SIZE]);
+         }
+         let len = items.len() / SIZE;
+         let mut vec = RawMenuVec {
+            cap: len,
+            ptr: items.as_mut_ptr().cast(),
+            len,
+         };
+         add_rows(&menu, &raw mut vec, Target::User(1));
+         items[..vec.len * SIZE]
+            .as_chunks::<SIZE>()
+            .0
+            .iter()
+            .map(|item| menu.label(item).unwrap_or_else(|| "-".to_owned()))
+            .collect::<Vec<_>>()
+            .join(", ")
+      };
+      let edit = |id, row, to: Option<(MenuSide, &str)>| {
+         edit_row(RowEdit {
+            id,
+            kind: MenuTarget::User,
+            row: RowPlace::new(MenuSide::Before, row).unwrap(),
+            to: to.map(|(side, by)| RowPlace::new(side, by).unwrap()),
+         });
+      };
+      let plain = "Mark As Read, -, Start a Call, -, Apps, Roles";
+      assert_eq!(drawn(), plain);
+
+      edit(1, "call", None);
+      edit(2, "call", None);
+      assert_eq!(drawn(), "Mark As Read, -, Apps, Roles");
+      assert_eq!(DROPS.load(Ordering::Relaxed), 1);
+      edit(3, "mark-read", None);
+      edit(4, "roles", Some((MenuSide::Before, "apps")));
+      assert_eq!(drawn(), "Roles, Apps");
+      assert!(restore_row(1) && restore_row(3));
+      edit(5, "mark-read", Some((MenuSide::After, "apps")));
+      assert_eq!(drawn(), "Roles, Apps, Mark As Read");
+
+      assert!(restore_row(2) && restore_row(4) && restore_row(5) && !restore_row(5));
+      assert_eq!(drawn(), plain);
+      assert_eq!(active(MenuTarget::User), 0);
    }
 
    #[test]

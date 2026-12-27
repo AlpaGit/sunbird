@@ -1289,6 +1289,7 @@ impl Platform for Desktop {
          Some(MountSlot::GifPicker) => gif_picker::remove(id),
          #[cfg(all(windows, x86_desktop))]
          None if selection::remove(id) => (),
+         None if context_menu::restore_row(id) => (),
          None => folder_icons::remove(id),
       }
    }
@@ -2385,6 +2386,30 @@ impl Platform for Desktop {
    fn place_action(&self, id: u64, side: MenuSide, row: &str) -> Result<(), UiRefusal> {
       let place = context_menu::RowPlace::new(side, row).ok_or(UiRefusal::NotFoundInThisBuild)?;
       context_menu::wasm_placed(id, place);
+      Ok(())
+   }
+
+   fn edit_menu_row(
+      &self,
+      id: u64,
+      kind: MenuTarget,
+      row: &str,
+      to: Option<(MenuSide, &str)>,
+   ) -> Result<(), UiRefusal> {
+      if !context_menu::supports(kind) {
+         return Err(UiRefusal::NotOnThisPlatform);
+      }
+      if to.is_none() && !context_menu::can_hide_rows() {
+         return Err(UiRefusal::NotFoundInThisBuild);
+      }
+      let place =
+         |side, row| context_menu::RowPlace::new(side, row).ok_or(UiRefusal::NotFoundInThisBuild);
+      context_menu::edit_row(context_menu::RowEdit {
+         id,
+         kind,
+         row: place(MenuSide::Before, row)?,
+         to: to.map(|(side, by)| place(side, by)).transpose()?,
+      });
       Ok(())
    }
 

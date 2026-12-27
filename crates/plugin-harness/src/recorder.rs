@@ -1230,6 +1230,25 @@ impl Platform for Recorder {
       Ok(())
    }
 
+   fn edit_menu_row(
+      &self,
+      id: u64,
+      target: MenuTarget,
+      row: &str,
+      to: Option<(MenuSide, &str)>,
+   ) -> Result<(), UiRefusal> {
+      self.asked(
+         format!("edit_menu_row {id} {target:?} {row:?} {to:?}"),
+         |host| {
+            host.desktop_ui()?;
+            capabilities::on_desktop_beside(to.map_or(row, |(_, by)| by))?;
+            capabilities::on_desktop_beside(row)
+         },
+      )?;
+      self.keep(format!("button {id}"));
+      Ok(())
+   }
+
    fn gif_action_removed(&self, action: &WasmGifAction) {
       record(format!("gif_action_removed {action:?}"));
       self.free(&format!("gif action {}", action.id));

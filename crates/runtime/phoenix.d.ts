@@ -1572,7 +1572,10 @@ declare namespace Phoenix {
       | "forward"
       | "copy-text"
       | "copy-link"
-      | "delete";
+      | "delete"
+      | "call"
+      | "apps"
+      | "boost";
   }
 
   /// What an `addMenuAction` row's menu was opened on. The id is under `id`

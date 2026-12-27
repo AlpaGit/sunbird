@@ -51,6 +51,7 @@ use crate::{
          Lease,
       },
       imports::{
+         Mounted,
          icon_uri,
          next_id,
          owner,
@@ -90,6 +91,16 @@ impl Drop for Action {
    }
 }
 
+impl From<ui::MenuSide> for MenuSide {
+   fn from(side: ui::MenuSide) -> Self {
+      match side {
+         ui::MenuSide::Before => Self::Before,
+         ui::MenuSide::After => Self::After,
+         ui::MenuSide::With => Self::With,
+      }
+   }
+}
+
 impl ui::HostAction for Guest {
    fn place(
       &mut self,
@@ -98,14 +109,9 @@ impl ui::HostAction for Guest {
       row: String,
    ) -> Result<(), ui::UiError> {
       let action = self.table.get(&action).map_err(|_| ui::UiError::Failed)?;
-      let side = match side {
-         ui::MenuSide::Before => MenuSide::Before,
-         ui::MenuSide::After => MenuSide::After,
-         ui::MenuSide::With => MenuSide::With,
-      };
       crate::platform()
          .ok_or(ui::UiError::NotOnThisPlatform)?
-         .place_action(action.0.id, side, &row)
+         .place_action(action.0.id, side.into(), &row)
          .map_err(refusal)
    }
 
@@ -263,6 +269,24 @@ impl Guest {
       action: ui::MenuAction,
    ) -> Result<Resource<Action>, ui::UiError> {
       self.register_action(tag, MenuTarget::Attach, action)
+   }
+
+   /// Moves Discord's own row `row` to `to`, or hides it without one.
+   pub(crate) fn edit_menu_row(
+      &mut self,
+      target: Option<ui::MenuTarget>,
+      row: &str,
+      to: Option<(MenuSide, &str)>,
+   ) -> Result<Resource<Mounted>, ui::UiError> {
+      let id = next_id();
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .edit_menu_row(id, target.map_or(MenuTarget::Message, from_wit), row, to)
+         .map_err(refusal)?;
+      self
+         .table
+         .push(Mounted::MenuRow(id))
+         .map_err(|_| ui::UiError::Failed)
    }
 
    pub(crate) fn add_gif_action(

@@ -1229,8 +1229,12 @@ pub const LOCATORS: &[Locator] = &[
             ("group dm", &menus.group_dm),
             ("server", &menus.guild),
          ] {
-            menu.as_ref().map_err(|err| format!("{what} menu: {err}"))?;
+            let menu = menu.as_ref().map_err(|err| format!("{what} menu: {err}"))?;
+            if menu.items.is_some_and(|items| items.style.drop.is_none()) {
+               return Err(format!("{what} menu: no drop for its items"));
+            }
          }
+         menus.item_drop.clone()?;
          menus
             .folder
             .as_ref()

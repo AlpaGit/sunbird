@@ -2790,8 +2790,8 @@ const fn panel_look(panel: &ui::FloatingPanel) -> crate::platform::FloatingPanel
    }
 }
 
-/// A mounted button, a held shortcut, an open page or a folder picture, which
-/// comes down when dropped.
+/// A mounted button, a held shortcut, an open page, a folder picture or an
+/// edited menu row, which comes down when dropped.
 pub enum Mounted {
    Button(u64),
    Shortcut(u64),
@@ -2803,6 +2803,7 @@ pub enum Mounted {
    Edited(u64),
    Page(u64),
    FolderIcon(u64),
+   MenuRow(u64),
 }
 
 impl Mounted {
@@ -2838,7 +2839,7 @@ impl Drop for Mounted {
          Self::Lens(id) => actions::remove_lens(id),
          Self::Edited(id) => actions::remove_edited(id),
          Self::Page(id) => pages::close(id),
-         Self::FolderIcon(id) => {
+         Self::FolderIcon(id) | Self::MenuRow(id) => {
             if let Some(platform) = crate::platform() {
                platform.unmount(id);
             }
@@ -3910,6 +3911,24 @@ impl ui::Host for Guest {
          .table
          .push(Mounted::VoiceJoin(id))
          .map_err(|_| ui::UiError::Failed)
+   }
+
+   fn hide_menu_row(
+      &mut self,
+      target: Option<ui::MenuTarget>,
+      row: String,
+   ) -> Result<Resource<Mounted>, ui::UiError> {
+      self.edit_menu_row(target, &row, None)
+   }
+
+   fn move_menu_row(
+      &mut self,
+      target: Option<ui::MenuTarget>,
+      row: String,
+      side: ui::MenuSide,
+      by: String,
+   ) -> Result<Resource<Mounted>, ui::UiError> {
+      self.edit_menu_row(target, &row, Some((side.into(), &by)))
    }
 
    fn set_folder_icon(

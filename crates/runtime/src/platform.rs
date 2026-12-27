@@ -2022,6 +2022,19 @@ pub trait Platform: Sync {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
+   /// Moves Discord's own row named `row` in `target`'s menu to a side of
+   /// another of its rows, or hides it without one, until [`Self::unmount`]
+   /// takes `id` down.
+   fn edit_menu_row(
+      &self,
+      _id: u64,
+      _target: MenuTarget,
+      _row: &str,
+      _to: Option<(MenuSide, &str)>,
+   ) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
    /// Adds `action` to the GIF picker's menu. Pressing it reaches
    /// [`crate::wasm_gif_press`].
    fn gif_action_added(&self, _action: &WasmGifAction) -> Result<(), UiRefusal> {

@@ -552,6 +552,14 @@ interface ui {
    add-edit-button: func(tag: u32, action: message-action) -> result<action, ui-error>;
    /// A row in the context menu on a person, a channel or a server. Desktop only.
    add-menu-action: func(tag: u32, target: menu-target, action: menu-action) -> result<action, ui-error>;
+   /// Hides Discord's own row named `row`, as in `action.place`, in the menu on `target`, or in a
+   /// message's menu with `none`, until every plugin hiding it drops its result. Rows inside a
+   /// submenu stay. `not-found-in-this-build` for a name it doesn't know and on a build where rows
+   /// can't be hidden. Desktop only.
+   hide-menu-row: func(target: option<menu-target>, row: string) -> result<mounted, ui-error>;
+   /// Moves Discord's own row named `row` to `side` of its row named `by` until the result is
+   /// dropped. A menu without both stays as it is. Desktop only.
+   move-menu-row: func(target: option<menu-target>, row: string, side: menu-side, by: string) -> result<mounted, ui-error>;
    /// A row under the statuses in the menu where you set your status (Online, Idle, Do Not
    /// Disturb, Invisible), which is the account sheet on a phone. Its callbacks are
    /// `menu-handler`'s, with `user` and your own id. On Desktop only the x86-64 Windows and Linux

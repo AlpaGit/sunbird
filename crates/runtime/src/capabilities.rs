@@ -39,8 +39,8 @@ impl MenuTarget {
    }
 }
 
-/// The names of Discord's own rows a plugin's row can go beside on desktop.
-pub const DESKTOP_MENU_ROWS: [&str; 11] = [
+/// The names of Discord's own rows plugins can edit or go beside on desktop.
+pub const DESKTOP_MENU_ROWS: [&str; 14] = [
    "mark-read",
    "mute",
    "privacy",
@@ -52,6 +52,9 @@ pub const DESKTOP_MENU_ROWS: [&str; 11] = [
    "copy-text",
    "copy-link",
    "delete",
+   "call",
+   "apps",
+   "boost",
 ];
 
 /// Whether desktop can place a row beside Discord's one named `row`.

@@ -1026,6 +1026,8 @@ pub struct ItemStyle {
    /// The color byte, [`ITEM_DANGER`] for red.
    pub color:     Option<usize>,
    pub submenu:   Option<ItemSubmenu>,
+   /// `drop_in_place` of one item.
+   pub drop:      Option<usize>,
 }
 
 /// How an [`ItemMenu`] row opens a submenu.
@@ -1068,6 +1070,8 @@ pub struct TargetMenus {
    /// `None` on a build from before the folder menu was rebuilt on the
    /// server menu's items, where it gets no rows.
    pub folder:   Found<Option<FolderMenu>>,
+   /// `drop_in_place` of one of the message menu's items.
+   pub item_drop: Found<usize>,
 }
 
 /// The menu under a server's name, over the channel list. Discord keeps its
@@ -1609,7 +1613,7 @@ pub fn target_menus(ix: &Index<'_>, item_size: usize) -> Found<TargetMenus> {
       b"MOVE_TO_MENU",
       b"REPORT_SERVER_NO_NAME",
    ]);
-   let menus = TargetMenus {
+   let mut menus = TargetMenus {
       user:     menu("user", &[b"GuildUserContextMenu", b"DMUserContextMenu"]),
       channel:  menu("channel", &[
          b"COLLAPSE_ALL_CATEGORIES",
@@ -1623,7 +1627,17 @@ pub fn target_menus(ix: &Index<'_>, item_size: usize) -> Found<TargetMenus> {
       ]),
       folder: folder_menu(ix, &guild),
       guild,
+      item_drop: Err("no menu drops the message menu's items".to_owned()),
    };
+   // Some builds compile the drop more than once, and any of them will do.
+   if let Some(drop) = [&menus.user, &menus.channel, &menus.group_dm, &menus.guild]
+      .into_iter()
+      .flatten()
+      .filter(|menu| menu.items.is_none())
+      .find_map(|menu| item_drop(ix, menu.rows).ok())
+   {
+      menus.item_drop = Ok(drop);
+   }
    match (&menus.user, &menus.channel, &menus.group_dm, &menus.guild) {
       (Err(user), Err(channel), Err(group_dm), Err(guild)) => {
          Err(format!("{user}; {channel}; {group_dm}; {guild}"))
@@ -1908,7 +1922,36 @@ fn item_style(
          .filter(|_| !color.is_some_and(overlaps) && !submenu.is_some_and(|s| overlaps(s.flag))),
       color: color.filter(|&at| !overlaps(at) && submenu.is_none_or(|s| s.flag != at)),
       submenu: submenu.filter(|s| !overlaps(s.flag) && color != Some(s.flag)),
+      drop: item_drop(ix, rows).ok(),
    })
+}
+
+/// The drop of the items the step `rows` walks, which it calls on a separator
+/// after another:
+///
+/// ```text
+/// cmp [previous], separator; jne keep; lea arg0, [item]; call drop
+/// ```
+#[cfg(desktop_locators)]
+fn item_drop(ix: &Index<'_>, rows: usize) -> Found<usize> {
+   let item = ix.isa.arg(0).ok_or("ISA has no first argument register")?;
+   let drops = ix
+      .func(rows)?
+      .flat_steps()
+      .windows(4)
+      .filter_map(|window| {
+         match [window[0].op, window[1].op, window[2].op, window[3].op] {
+            [
+               Op::Cmp { value: 1..0x10, .. } | Op::CmpMem { value: 1..0x10, .. },
+               Op::Branch(_),
+               Op::Offset { reg, .. } | Op::Move { dst: reg, .. },
+               Op::Call(drop),
+            ] if reg == item => Some(drop),
+            _ => None,
+         }
+      })
+      .collect();
+   only(drops, "the menu item drop")
 }
 
 /// Every constant `func` stores `size` bytes wide into a struct of at most

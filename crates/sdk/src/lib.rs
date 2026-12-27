@@ -349,7 +349,8 @@ names! {
 }
 
 names! {
-   /// Discord's own rows in its context menus, which `ui.action.place` puts a row next to.
+   /// Discord's own rows in its context menus, which `ui.action.place` puts a row next to,
+   /// `ui.hide-menu-row` hides and `ui.move-menu-row` moves.
    MenuRow {
       /// Whichever row the message menu, or on phones a channel's, starts with. Phones take a row
       /// only `before` it.
@@ -374,6 +375,12 @@ names! {
       CopyLink = "copy-link",
       /// A message's Delete Message.
       Delete = "delete",
+      /// A person's Start a Call.
+      Call = "call",
+      /// A message's or a person's Apps.
+      Apps = "apps",
+      /// Server Boost, in the menu under a server's name.
+      Boost = "boost",
    }
 }
 
