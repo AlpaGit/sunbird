@@ -86,16 +86,23 @@ try {
         }
     }
 
-    # Update Desktop and Start Menu shortcuts
+    # Install transparent auto-updating launcher and update Desktop/Start Menu shortcuts
+    $launcherPs1 = Join-Path $sunbirdDir "launch-sunbird-alpa.ps1"
+    $launcherVbs = Join-Path $sunbirdDir "launch-sunbird-alpa.vbs"
+    Copy-Item (Join-Path $PSScriptRoot "launch-sunbird-alpa.ps1") $launcherPs1 -Force
+    $psCmd = "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"`"$launcherPs1`"`" -Repo `"`"AlpaGit/sunbird`"`" -DiscordRoot `"`"$DiscordRoot`"`""
+    Set-Content -Path $launcherVbs -Value "CreateObject(`"WScript.Shell`").Run `"$psCmd`", 0, False" -Encoding Ascii
+
     $ws = New-Object -ComObject WScript.Shell
-    $argsStr = '--discord "' + $DiscordRoot + '" "' + $alpaDll + '"'
+    $wscriptExe = Join-Path $env:SystemRoot "System32\wscript.exe"
+    $vbsArgs = "//B //Nologo `"$launcherVbs`""
     foreach ($lnkPath in @(
         (Join-Path $env:USERPROFILE "Desktop\Sunbird.lnk"),
         (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Sunbird.lnk")
     )) {
         $sc = $ws.CreateShortcut($lnkPath)
-        $sc.TargetPath = $alpaExe
-        $sc.Arguments = $argsStr
+        $sc.TargetPath = $wscriptExe
+        $sc.Arguments = $vbsArgs
         $sc.WorkingDirectory = $sunbirdDir
         if (Test-Path (Join-Path $sunbirdDir "sunbird.exe")) {
             $sc.IconLocation = (Join-Path $sunbirdDir "sunbird.exe") + ",0"
