@@ -57,6 +57,23 @@ if (Test-Path $lockPath) {
 }
 Set-Content -Path $lockPath -Value $PID -NoNewline
 
+function Invoke-Git {
+    param([Parameter(ValueFromRemainingArguments = $true)][string[]]$GitArgs)
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $out = & git @GitArgs 2>&1
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+    if ($code -ne 0) {
+        $msg = ($out | Out-String).Trim()
+        throw "git $($GitArgs -join ' ') failed ($code): $msg"
+    }
+    return $out
+}
+
 function Load-State {
     if (Test-Path $statePath) {
         try { return (Get-Content $statePath -Raw | ConvertFrom-Json) } catch { }
@@ -124,27 +141,37 @@ try {
         }
     }
 
-    $oldMain = (git rev-parse main).Trim()
-    git fetch upstream main 2>&1 | Out-Null
-    $newUpstream = (git rev-parse upstream/main).Trim()
+    $oldMain = (Invoke-Git rev-parse main | Select-Object -First 1).ToString().Trim()
+    Invoke-Git fetch upstream main | Out-Null
+    $newUpstream = (Invoke-Git rev-parse upstream/main | Select-Object -First 1).ToString().Trim()
 
     if ($newUpstream -ne $oldMain) {
         Write-Log "Upstream changed: $($oldMain.Substring(0,8)) -> $($newUpstream.Substring(0,8)). Syncing..."
         try {
-            & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "sync-upstream.ps1") -Push 2>&1 | ForEach-Object { Write-Log "  [sync] $_" }
-            if ($LASTEXITCODE -ne 0) { throw "sync-upstream.ps1 exited with $LASTEXITCODE" }
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "sync-upstream.ps1") -Push 2>&1 | ForEach-Object { Write-Log "  [sync] $_" }
+                $syncCode = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
+            if ($syncCode -ne 0) { throw "sync-upstream.ps1 exited with $syncCode" }
         } catch {
             Write-Log "ERROR during rebase/sync: $_. Aborting rebase cleanly."
-            git rebase --abort 2>$null
-            git checkout alpa 2>$null
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            & git rebase --abort 2>$null
+            & git checkout alpa 2>$null
+            $ErrorActionPreference = $prevEap
             exit 1
         }
     } else {
         Write-Log "Upstream main unchanged ($($oldMain.Substring(0,8)))."
     }
 
-    git checkout alpa 2>&1 | Out-Null
-    $currentMain = (git rev-parse main).Trim()
+    Invoke-Git checkout alpa | Out-Null
+    $currentMain = (Invoke-Git rev-parse main | Select-Object -First 1).ToString().Trim()
     $currentVer = Get-SunbirdVersion
     $localPhoenix = Get-LatestLocalPhoenixBuild
 
@@ -232,11 +259,18 @@ try {
     }
 
     Write-Log "Starting release build + publish (reason: $reason)..."
-    $shortSha = (git rev-parse --short HEAD).Trim()
+    $shortSha = (Invoke-Git rev-parse --short HEAD | Select-Object -First 1).ToString().Trim()
     $newTag = "alpa-" + (Get-Date -Format "yyyy.MM.dd-HHmm") + "-" + $shortSha
 
-    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "publish-release.ps1") -Tag $newTag 2>&1 | ForEach-Object { Write-Log "  [release] $_" }
-    if ($LASTEXITCODE -ne 0) { throw "publish-release.ps1 failed with $LASTEXITCODE" }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "publish-release.ps1") -Tag $newTag 2>&1 | ForEach-Object { Write-Log "  [release] $_" }
+        $relCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($relCode -ne 0) { throw "publish-release.ps1 failed with $relCode" }
 
     # Deploy locally WITHOUT killing a running Discord call
     $relOut = Join-Path $TargetDir "release"
