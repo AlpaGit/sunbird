@@ -71,6 +71,7 @@ try {
     $dllAsset = Join-Path $stage "phoenix-alpa-windows-x86_64.dll"
     $pluginAsset = Join-Path $stage "sunbird-discord-mcp.js"
     $installerAsset = Join-Path $stage "install-sunbird-mcp.ps1"
+    $launcherAsset = Join-Path $stage "launch-sunbird-alpa.ps1"
     $zipAsset = Join-Path $stage "sunbird-alpa-windows-x86_64.zip"
     $sumsAsset = Join-Path $stage "SHA256SUMS.txt"
 
@@ -78,19 +79,21 @@ try {
     Copy-Item (Join-Path $relOut "phoenix.dll") $dllAsset -Force
     Copy-Item (Join-Path $RepoRoot "alpa\plugins\sunbird-discord-mcp.js") $pluginAsset -Force
     Copy-Item (Join-Path $RepoRoot "alpa\install-sunbird-mcp.ps1") $installerAsset -Force
+    Copy-Item (Join-Path $RepoRoot "alpa\launch-sunbird-alpa.ps1") $launcherAsset -Force
 
     # Build self-contained ZIP with double-click install.bat
     Copy-Item $exeAsset $bundleDir -Force
     Copy-Item $dllAsset $bundleDir -Force
     Copy-Item $pluginAsset $bundleDir -Force
     Copy-Item $installerAsset $bundleDir -Force
+    Copy-Item $launcherAsset $bundleDir -Force
     $batContent = "@echo off`r`npowershell -NoProfile -ExecutionPolicy Bypass -File `"%~dp0install-sunbird-mcp.ps1`"`r`npause`r`n"
     Set-Content -Path (Join-Path $bundleDir "install.bat") -Value $batContent -Encoding Ascii -NoNewline
 
     Compress-Archive -Path (Join-Path $bundleDir "*") -DestinationPath $zipAsset -Force
 
     # Generate SHA256SUMS.txt
-    $assetFiles = @($exeAsset, $dllAsset, $pluginAsset, $installerAsset, $zipAsset)
+    $assetFiles = @($exeAsset, $dllAsset, $pluginAsset, $installerAsset, $launcherAsset, $zipAsset)
     $sums = foreach ($f in $assetFiles) {
         $h = (Get-FileHash -Path $f -Algorithm SHA256).Hash.ToLower()
         "$h  $(Split-Path -Leaf $f)"
@@ -128,7 +131,7 @@ irm https://github.com/AlpaGit/sunbird/releases/latest/download/install-sunbird-
         "--latest"
     )
     if ($Draft) { $ghArgs += "--draft" }
-    $ghArgs += @($exeAsset, $dllAsset, $pluginAsset, $installerAsset, $zipAsset, $sumsAsset)
+    $ghArgs += @($exeAsset, $dllAsset, $pluginAsset, $installerAsset, $launcherAsset, $zipAsset, $sumsAsset)
 
     Write-Host "Publishing GitHub Release $Tag..." -ForegroundColor Cyan
     & gh @ghArgs
