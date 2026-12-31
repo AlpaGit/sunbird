@@ -95,20 +95,19 @@ scenario!(shows_only_on_a_message_with_text, |app| {
    assert!(!row.shown_on(&Message::new(901)));
 });
 
-scenario!(puts_its_row_below_forward_where_the_client_can, |app| {
-   let place = app.action().place();
-
-   if !app.host().desktop() {
-      assert_eq!(place, None);
+scenario!(puts_its_row_below_forward_or_first_on_phones, |app| {
+   let (side, row) = if app.host().desktop() {
+      (MenuSide::After, "forward")
    } else {
-      assert_eq!(
-         place,
-         Some(Placement {
-            side: MenuSide::After,
-            row:  "forward".to_owned(),
-         })
-      );
-   }
+      (MenuSide::Before, "first")
+   };
+   assert_eq!(
+      app.action().place(),
+      Some(Placement {
+         side,
+         row: row.to_owned(),
+      })
+   );
 });
 
 scenario!(draws_the_translation_under_the_message, |app| {
