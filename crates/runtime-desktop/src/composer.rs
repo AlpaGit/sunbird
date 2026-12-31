@@ -642,14 +642,15 @@ pub mod buttons {
       if empty {
          return node;
       }
-      push_component(node, ACCOUNT_NODE_KEY, &raw const ACCOUNT_NODE_VTBL)
+      push_component(node, ACCOUNT_NODE_KEY, 1, &raw const ACCOUNT_NODE_VTBL)
    }
 
    /// Pushes a GPUI component leaf named `key` onto `node`. It draws the
-   /// element that `vtbl`'s call returns.
+   /// element that `vtbl`'s call, handed `data`, returns.
    pub fn push_component(
       node: *mut c_void,
       key: &'static str,
+      data: u64,
       vtbl: *const RcFnVtbl,
    ) -> *mut c_void {
       if node.is_null() || !gpui::located() {
@@ -658,7 +659,7 @@ pub mod buttons {
       let Some(fns) = ACCOUNT_NODE_FNS.get() else {
          return node;
       };
-      let Some(rc) = gpui::alloc_rc_u64(1) else {
+      let Some(rc) = gpui::alloc_rc_u64(data) else {
          return node;
       };
       let mut element = gpui::Scratch::<ACCOUNT_NODE_CAP>::zeroed();

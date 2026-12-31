@@ -140,7 +140,7 @@ unsafe extern "C" fn tab_row(row: *mut c_void, search: *mut c_void) -> *mut c_vo
    if lock(&BUTTONS).is_empty() {
       return row;
    }
-   buttons::push_component(row, "sunbird-gif-tab", &raw const TAB_VTBL)
+   buttons::push_component(row, "sunbird-gif-tab", 1, &raw const TAB_VTBL)
 }
 
 static TAB_VTBL: RcFnVtbl = RcFnVtbl::for_u64(call_tab as *const c_void);

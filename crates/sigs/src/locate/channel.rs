@@ -41,6 +41,13 @@ const SIDEBAR_RESIZE: &[u8] = b"sidebar_resize::SidebarResize";
 const SIDEBAR_HANDLE_ID: &[u8] = b"channel-sidebar-resize";
 /// The channel header toolbar's member list button id.
 const TOOLBAR_MEMBERS_ID: &[u8] = b"tb-members";
+/// The id of a hover target only [`TextRow`]'s row has.
+const TEXT_ROW_ID: &[u8] = b"row-slop";
+/// The format string of the channel name's element id in [`TextRow`]'s row,
+/// after its length.
+const TEXT_NAME_ID: &[u8] = b"\x08ch-name-";
+/// The most bytes [`TextRow::line`] takes.
+const MAX_LINE: usize = 0x200;
 /// The most bytes the width getter and the two small functions calling it
 /// take. The getter's third caller, which saves the width, takes 160 or more.
 const SMALL: usize = 0x60;
@@ -1430,6 +1437,140 @@ fn render_args(ix: &Index<'_>, steps: &[Step], call_at: usize) -> Option<RenderA
       window: spill(2)?,
       app:    spill(3)?,
    })
+}
+
+/// The row of a text channel, which Windows 2.0.101989 and Linux 2.0.102204
+/// draw apart from [`ChannelRow`]'s.
+///
+/// The row puts its channel id and the parts it built into a struct and calls
+/// `line(&parts, node) -> node`, which adds each through `child(node, part) ->
+/// node`: the name, then two parts a row can lack.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct TextRow {
+   pub line: usize,
+   /// The call adding the name in `line`.
+   pub site: usize,
+   /// `[parts+name]` is the name's node, and `[parts]` the channel id.
+   pub name: usize,
+}
+
+/// Finds [`TextRow`], none on a build whose rows are all [`ChannelRow`]'s.
+pub fn text_row(ix: &Index<'_>) -> Found<Option<TextRow>> {
+   let rows = ix.literal(TEXT_ROW_ID).and(&ix.literal(CHANNEL_ROW_ID));
+   if rows.is_empty() {
+      return Ok(None);
+   }
+   let row = rows.one("text channel row")?;
+   let mut callees = row.calls();
+   callees.sort_unstable();
+   callees.dedup();
+   let lines = callees
+      .into_iter()
+      .filter_map(|callee| ix.func(callee).ok())
+      .filter(|func| func.size() <= MAX_LINE)
+      .filter_map(|func| {
+         let (site, name) = name_child(ix, &func)?;
+         Some(TextRow {
+            line: func.start,
+            site,
+            name,
+         })
+      })
+      .collect::<Vec<_>>();
+   let found = one("text channel row line", &lines)?;
+   parts_start_with_channel(ix, &row, found.name)?;
+   Ok(Some(found))
+}
+
+/// The call in `line` adding the part it does not check for null, and that
+/// part's offset, when the function adds three parts of its first argument.
+fn name_child(ix: &Index<'_>, line: &Func<'_>) -> Option<(usize, usize)> {
+   let steps = line.steps();
+   let (parts, part) = (ix.isa.arg(0)?, ix.isa.arg(1)?);
+   let held = holders(ix.isa, &steps, parts);
+   let spilled = steps.iter().take(PROLOGUE).find_map(|step| {
+      match step.op {
+         Op::Store {
+            value: Value::Reg(reg),
+            base,
+            offset,
+            size: 8,
+         } if reg == parts => Some((base, offset)),
+         _ => None,
+      }
+   });
+   let holds_parts = |at: usize, reg: Reg| {
+      held[at] & 1 << reg != 0
+         || setter_of(ix, &steps, at, reg).is_some_and(|set| {
+            matches!(steps[set].op, Op::Load { base, offset, size: 8, .. }
+               if Some((base, offset)) == spilled)
+         })
+   };
+   let added = steps
+      .iter()
+      .enumerate()
+      .filter_map(|(at, step)| {
+         let Op::Call(child) = step.op else {
+            return None;
+         };
+         let set = setter_of(ix, &steps, at, part)?;
+         let Op::Load {
+            base,
+            offset,
+            size: 8,
+            ..
+         } = steps[set].op
+         else {
+            return None;
+         };
+         let checked = steps[set + 1..at].iter().any(|step| {
+            matches!(step.op, Op::Test { lhs, .. } if lhs == part)
+               || matches!(step.op, Op::Cmp { reg, value: 0 } if reg == part)
+         });
+         holds_parts(set, base).then_some((at, child, offset, checked))
+      })
+      .collect::<Vec<_>>();
+   let [(at, first, name, false), (_, second, _, true), (_, third, _, true)] = added[..] else {
+      return None;
+   };
+   (first == second && first == third && rows::hookable(ix, &steps[at]))
+      .then_some((steps[at].at, usize::try_from(name).ok()?))
+}
+
+/// Checks that the struct `row` stores its name's node into, `name` bytes in,
+/// starts with the channel id that keys the name's element.
+fn parts_start_with_channel(ix: &Index<'_>, row: &Func<'_>, name: usize) -> Found<()> {
+   let first = usize::from(ix.isa.arg(0).ok_or("no first argument register")?);
+   let builders = ix.literal(TEXT_NAME_ID);
+   let mut channels = Vec::new();
+   let mut stores = Vec::new();
+   flow::walk(ix.isa, &row.steps(), |_, step, regs| {
+      match step.op {
+         Op::Call(callee) if builders.iter().any(|func| func.start == callee) => {
+            channels.push(regs[first]);
+         },
+         Op::Store {
+            value: Value::Reg(reg),
+            base,
+            offset,
+            size: 8,
+         } => {
+            if let Val::Stack(slot) = regs[usize::from(base)] {
+               stores.push((slot + offset, regs[usize::from(reg)]));
+            }
+         },
+         _ => {},
+      }
+   });
+   let channel = one("text channel name builder", &channels)?;
+   let name = isize::try_from(name).map_err(|_| "the name's offset does not fit")?;
+   let starts = channel != Val::Unknown
+      && stores.iter().any(|&(slot, value)| {
+         value == channel && stores.iter().any(|&(other, _)| other == slot + name)
+      });
+   starts
+      .then_some(())
+      .ok_or_else(|| "the text channel row's parts do not start with its channel id".to_owned())
 }
 
 /// The one `ListItem` label setter call in the row, after the channel id's

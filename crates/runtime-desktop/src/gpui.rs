@@ -2988,6 +2988,12 @@ fn inline_row(b: &Builder, pieces: &[Piece], font_px: f32) -> RawDiv {
 /// 100% zoom.
 pub const NAME_PIECE_PX: f32 = 13.0;
 
+/// `pieces` in a row, as after a name.
+#[cfg(x86_desktop)]
+pub fn pieces_row(pieces: &[Piece]) -> Option<RawDiv> {
+   Some(inline_row(&Builder::new(SYMBOLS.get()?), pieces, NAME_PIECE_PX))
+}
+
 /// The box an icon gets in a row of `font_px` text, in px at 100% zoom.
 pub const fn icon_px(font_px: f32) -> f32 {
    font_px + 3.0

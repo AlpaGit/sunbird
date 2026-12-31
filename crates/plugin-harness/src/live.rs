@@ -52,6 +52,14 @@ const TAKEN: Duration = Duration::from_secs(20);
 /// How long the client gets to draw a channel a link opened.
 const DRAWN: Duration = Duration::from_secs(10);
 
+/// The live harness runs beside the client. Only x86-64 hooks the separate
+/// text channel row, and a remote probe may not have a channel list visible.
+const CHANNEL_DRAWS: &[&str] = if cfg!(target_arch = "x86_64") {
+   &["channel-start", "channel-end"]
+} else {
+   &[]
+};
+
 /// What a message the other member says holds, picked for what plugins that
 /// rewrite, colour or hide messages have to take without an error.
 const SAID: [&str; 5] = [
@@ -690,7 +698,7 @@ impl Live<'_> {
 
       probe::record_elements(shell, token, true)?;
       let mut drawn = Report::default();
-      report.take(probe::check_canary(shell, token, self.canary, || {
+      report.take(probe::check_canary(shell, token, self.canary, CHANNEL_DRAWS, || {
          let start = Instant::now();
 
          loop {
@@ -698,7 +706,11 @@ impl Live<'_> {
             let remaining = (DRAWN + probe::DRAW).saturating_sub(start.elapsed());
             let initialized = log.contains("canary: got cache");
             let drew_message = log.contains("canary: drew message-");
-            if remaining.is_zero() || (initialized && drew_message) {
+            // The channel list can redraw after the message pane.
+            let drew_channel = CHANNEL_DRAWS
+               .iter()
+               .all(|place| log.contains(&format!("canary: drew {place}")));
+            if remaining.is_zero() || (initialized && drew_message && drew_channel) {
                let drew_slots = probe::drawn_slots(shell, token)?.is_none_or(|drawn| {
                   probe::ALWAYS_SLOTS
                      .iter()

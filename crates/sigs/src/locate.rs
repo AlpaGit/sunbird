@@ -2793,6 +2793,25 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "text channel row",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.isa == crate::index::Isa::Aarch64 {
+            return Ok("unsupported desktop target".to_owned());
+         }
+         let Some(row) = channel::text_row(ix)? else {
+            return Ok("none on this build".to_owned());
+         };
+         Ok(format!(
+            "line {}, name +{:#x} added at {:#x}",
+            hookable(ix, row.line)?,
+            row.name,
+            row.site
+         ))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "channel row start slot",
       families: DESKTOP,
       run:      |ix| {
