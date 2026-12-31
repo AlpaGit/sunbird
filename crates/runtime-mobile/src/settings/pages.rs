@@ -560,8 +560,10 @@ fn sunbird_item() -> Option<Tree> {
       trailing,
    )];
    // Plugins update in place, so the site's full download is only for an
-   // in-app loader install.
-   if update.loader.is_some() && in_app && !busy {
+   // in-app loader install. The Xposed module runs in Discord's own APK, which
+   // the site's cannot install over.
+   let module = std::env::var_os("PHOENIX_HOME").is_some();
+   if update.loader.is_some() && in_app && !busy && !module {
       kids.push(row(8.0, vec![
          grow(label(
             "Or get the full download from the site",

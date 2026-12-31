@@ -127,8 +127,8 @@ pub fn table() -> Option<&'static Table> {
 pub fn load() -> Result<(), LoadError> {
    let path = base_apk()?;
    let names = phoenix_wire::names::all();
-   // The loader ships inside the APK, so a stamp that still matches means the
-   // same Discord and the same names.
+   // The stamp holds the loader's version too, so one that still matches means
+   // the same Discord and the same names.
    let saved = phoenix_runtime::state()
       .map(|state| state.home.join("host-names.json"))
       .zip(phoenix_runtime::located::stamp(&path));

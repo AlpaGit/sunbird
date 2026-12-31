@@ -575,7 +575,7 @@ impl Platform for Mobile {
 
    #[cfg(target_os = "android")]
    fn loader_updates(&self) -> LoaderUpdates {
-      if loader::signer() == loader::Signer::Sunbird {
+      if loader::module().is_some() || loader::signer() == loader::Signer::Sunbird {
          LoaderUpdates::InApp
       } else {
          LoaderUpdates::ByHand
