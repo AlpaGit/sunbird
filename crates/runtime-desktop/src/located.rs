@@ -835,7 +835,8 @@ pub fn get<T: Serialize + DeserializeOwned>(
 }
 
 /// Writes what changed for the next start, and logs how many results were
-/// reused.
+/// reused. After a critical patch failed the next start locates everything
+/// again, or a saved miss would keep Discord on No Access until its next update.
 pub fn save() {
    let Some(cache) = cache().take() else {
       return;
@@ -845,6 +846,10 @@ pub fn save() {
       cache.reused,
       cache.found
    );
+   if !crate::health::snapshot().critical_failures().is_empty() {
+      let _ = fs::remove_file(&cache.path);
+      return;
+   }
    if !cache.changed {
       return;
    }
@@ -854,7 +859,9 @@ pub fn save() {
 }
 
 /// This Discord file and these locators: the file's size and modification
-/// time, its unwind table or build ID, and the locators' source hash.
+/// time, its unwind table or build ID, this Sunbird's version, since some
+/// locators are in this crate, and the source hash of the rest, which a
+/// development build changes without a new version.
 fn key(image: &Image<'_>) -> String {
    let file = fs::metadata(&image.path).ok();
    let size = file.as_ref().map_or(0, fs::Metadata::len);
@@ -873,7 +880,11 @@ fn key(image: &Image<'_>) -> String {
       },
       |id| fnv(id.as_bytes()),
    );
-   format!("{}:{size}:{modified}:{build}", phoenix_sigs::SOURCE)
+   format!(
+      "{}:{}:{size}:{modified}:{build}",
+      phoenix_runtime::update::VERSION,
+      phoenix_sigs::SOURCE
+   )
 }
 
 fn fnv(bytes: &[u8]) -> u64 {
