@@ -486,10 +486,9 @@ pub static AUTOCOMPLETE: Locator<Autocomplete> =
    Locator::new("autocomplete::autocomplete", |ix| autocomplete::autocomplete(ix));
 pub static PENDING_COUNTS: Locator<PendingCounts> =
    Locator::new("counts::pending_counts", |ix| counts::pending_counts(ix));
-pub static UNREAD_BADGE: Locator<locate::CodePatch> =
-   Locator::new("badge::unread_badge", |ix| {
-      phoenix_sigs::locate::badge::unread_badge(ix)
-   });
+#[cfg(all(x86_desktop, windows))]
+pub static ACTIVE_BADGE: Locator<(usize, usize)> =
+   Locator::new("badge::collect_accounts", |ix| locate::badge::collect_accounts(ix));
 pub static SELECTABLE: Locator<Selectable> =
    Locator::new("selectable::selectable", |ix| selectable::selectable(ix));
 pub static SELECTION_COPY: Locator<usize> =
@@ -691,7 +690,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       #[cfg(x86_desktop)]
       &AUTOCOMPLETE,
       &PENDING_COUNTS,
-      &UNREAD_BADGE,
+      #[cfg(all(x86_desktop, windows))]
+      &ACTIVE_BADGE,
       &SELECTABLE,
       &SELECTION_COPY,
       &RAIL_ITEM,

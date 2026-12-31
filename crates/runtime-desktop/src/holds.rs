@@ -268,7 +268,7 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       #[cfg(all(x86_desktop, windows))]
       Hold::StillTypingDots => crate::typing_dots::ready(),
       #[cfg(all(x86_desktop, windows))]
-      Hold::ActiveAccountBadge => crate::unread_badge::active::ready(),
+      Hold::ActiveAccountBadge => crate::active_badge::ready(),
       #[cfg(all(x86_desktop, windows))]
       Hold::ExpandedMessageToolbar => crate::message_toolbar::expanded::ready(),
       #[cfg(not(all(x86_desktop, windows)))]
@@ -502,7 +502,7 @@ fn apply(held: &[Held]) {
    #[cfg(any(x86_desktop, arm64_desktop))]
    crate::gif_paste::enable(held.iter().any(|entry| entry.hold == Hold::GifPaste));
    #[cfg(all(x86_desktop, windows))]
-   crate::unread_badge::active::enable(held.iter().any(|h| h.hold == Hold::ActiveAccountBadge));
+   crate::active_badge::enable(held.iter().any(|h| h.hold == Hold::ActiveAccountBadge));
    #[cfg(all(x86_desktop, windows))]
    crate::message_toolbar::expanded::enable(
       held

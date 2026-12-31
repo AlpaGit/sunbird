@@ -285,7 +285,7 @@ pub unsafe fn observe_app(app: *mut c_void) {
       if let Some(wake) = transport::Wake::new() {
          let _ = WAKE.set(wake);
          #[cfg(all(x86_desktop, windows))]
-         crate::unread_badge::active::sync_front();
+         crate::active_badge::sync_front();
       }
    }
 }

@@ -5,6 +5,8 @@
 #![cfg(any(windows, target_os = "macos", target_os = "linux"))]
 
 mod accessories;
+#[cfg(all(x86_desktop, windows))]
+mod active_badge;
 mod app_icon;
 #[cfg(any(x86_desktop, target_os = "macos"))]
 mod autoscroll;
@@ -152,7 +154,6 @@ mod timestamps;
 mod titlebar;
 mod toolbar;
 #[cfg(all(windows, x86_desktop))] mod typing_dots;
-mod unread_badge;
 mod user_link;
 mod user_panel;
 mod user_settings;
@@ -665,8 +666,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
       feature("headers", || headers::arm64::install(&image, &ix));
    }
    #[cfg(all(x86_desktop, windows))]
-   feature("active_account_badge", || unread_badge::active::install(&image, &ix));
-   feature("unread_badge", || unread_badge::install(&image, &ix));
+   feature("active_account_badge", || active_badge::install(&image, &ix));
    feature("counts", || counts::install(&image, &ix));
    feature("server_tooltip", || server_tooltip::install(&image, &ix));
    feature("folder_icons", || folder_icons::install(&image, &ix));
@@ -811,7 +811,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    drop(ix);
    *PREPARED.lock().unwrap_or_else(PoisonError::into_inner) = Some((image, registry?));
    #[cfg(all(x86_desktop, windows))]
-   unread_badge::active::prepare(home);
+   active_badge::prepare(home);
    Ok(())
 }
 
@@ -850,7 +850,7 @@ pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
    if let Some((image, registry)) = prepared {
       let started = phoenix_runtime::start_hooked(&Desktop, image, registry, home, bundled);
       #[cfg(all(x86_desktop, windows))]
-      unread_badge::active::started();
+      active_badge::started();
       return started;
    }
    let started = (|| {
@@ -1109,7 +1109,7 @@ impl Platform for Desktop {
       #[cfg(any(x86_desktop, all(target_os = "macos", target_arch = "aarch64")))]
       role_colors::account_switched();
       #[cfg(all(x86_desktop, windows))]
-      unread_badge::active::sync_front();
+      active_badge::sync_front();
    }
 
    fn front_account(&self) -> FrontAccount {
@@ -1127,7 +1127,7 @@ impl Platform for Desktop {
       if let FrontAccount::User(user) = front {
          role_colors::front_observed(&state.files_dir(), user);
          #[cfg(all(x86_desktop, windows))]
-         unread_badge::active::front_ready(user);
+         active_badge::front_ready(user);
       }
       front
    }
