@@ -47,6 +47,7 @@ mod gif_shuffle;
 mod global_badges;
 mod hide_composer_buttons;
 mod hide_media;
+mod hide_messages;
 mod horizontal_server_list;
 mod ignore_calls;
 mod image_zoom;

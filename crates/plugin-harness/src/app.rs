@@ -2653,6 +2653,25 @@ impl App {
       serde_json::from_str(&message?).ok()
    }
 
+   /// The messages the plugin had Discord drop, as if they were deleted.
+   /// Discord takes them like a change [`Self::edited`] reads.
+   #[must_use]
+   pub fn dropped(&self) -> Vec<u64> {
+      #[derive(Deserialize)]
+      struct Dropped {
+         id: String,
+      }
+      while self.session.taken().is_some() {}
+      self.change(Change::Typing {
+         user:    ACCOUNT + 1,
+         channel: 1,
+      });
+      std::iter::from_fn(|| self.session.taken())
+         .filter_map(|taken| serde_json::from_str::<Dropped>(&taken).ok())
+         .filter_map(|dropped| dropped.id.parse().ok())
+         .collect()
+   }
+
    /// What the plugin draws at `spot` for the thing with `id`, by priority,
    /// once it has finished what drawing it started.
    ///
