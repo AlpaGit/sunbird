@@ -1,5 +1,6 @@
 //! `background-image`: a picture of the theme's drawn by GPUI's own image
-//! element, added first among a container's children so it lies under them.
+//! element, or a video by Discord's, added first among a container's children
+//! so it lies under them.
 //!
 //! GPUI fits an image inside its box. `cover::paint` widens it to cover the
 //! box, as CSS `background-size: cover` does, and picks the frame of a GIF:
@@ -7,7 +8,10 @@
 
 use std::{
    fs,
-   io::Cursor,
+   io::{
+      Cursor,
+      Read as _,
+   },
    path::Path,
 };
 
@@ -34,12 +38,14 @@ pub type Images = Vec<Picture>;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Picture {
-   url:  String,
+   url:   String,
    /// The asset path it is served at, and the ID of the box it fills.
-   path: String,
+   path:  String,
    /// When each frame of a GIF ends, in milliseconds from its start. Empty
    /// for a still picture.
-   ends: Vec<u64>,
+   ends:  Vec<u64>,
+   /// What Discord's player opens a video by.
+   video: Option<String>,
 }
 
 /// The largest file read.
@@ -50,7 +56,14 @@ const MOST_DECODED: u64 = 256 << 20;
 
 #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
 use crate::{
-   elements::gray::supported,
+   elements::{
+      gray::supported,
+      video::{
+         element as video,
+         plays,
+         source,
+      },
+   },
    redraw::rendering_app as app,
 };
 
@@ -62,6 +75,21 @@ const fn app() -> Option<*mut std::ffi::c_void> {
 #[cfg(not(all(x86_desktop, any(windows, target_os = "linux"))))]
 const fn supported() -> bool {
    false
+}
+
+#[cfg(not(all(x86_desktop, any(windows, target_os = "linux"))))]
+const fn plays() -> bool {
+   false
+}
+
+#[cfg(not(all(x86_desktop, any(windows, target_os = "linux"))))]
+const fn source(_: &str) -> String {
+   String::new()
+}
+
+#[cfg(not(all(x86_desktop, any(windows, target_os = "linux"))))]
+const fn video(_: &str, _: usize, _: *mut std::ffi::c_void) -> Option<RawAnyElement> {
+   None
 }
 
 /// Whether `sheet` gives a container a background image.
@@ -87,6 +115,17 @@ pub fn read(elements: &Elements, file: &str, home: Option<&Path>) -> (Images, Th
    }
    let picture = |url: &str| {
       let path = super::contained(url, file, home).ok_or("no such file in the themes folder")?;
+      if let Some(webm) = video_type(&path) {
+         if !plays() {
+            return Err("this Discord can't loop a video".to_owned());
+         }
+         if webm && cfg!(target_os = "linux") {
+            return Err("Discord loops no WebM on Linux, only MP4".to_owned());
+         }
+         let source = source(path.to_str().ok_or("its path is not Unicode")?);
+         // Nothing is served at its path, which still tells videos apart.
+         return Ok((source.clone().into_bytes(), Vec::new(), Some(source)));
+      }
       let size = fs::metadata(&path).map_err(|err| err.to_string())?.len();
       if size > LARGEST {
          return Err(format!("larger than {} MiB", LARGEST >> 20));
@@ -97,14 +136,14 @@ pub fn read(elements: &Elements, file: &str, home: Option<&Path>) -> (Images, Th
       } else if known(&bytes) {
          Vec::new()
       } else {
-         return Err("not a PNG, JPEG, WebP or GIF picture".to_owned());
+         return Err("not a PNG, JPEG, WebP, GIF, MP4 or WebM file".to_owned());
       };
-      Ok((bytes, ends))
+      Ok((bytes, ends, None))
    };
    images
       .into_iter()
       .filter_map(|url| {
-         let (bytes, ends) = picture(url)
+         let (bytes, ends, video) = picture(url)
             .inspect_err(|err| log::warn!("element rules: {file}: background-image {url}: {err}"))
             .ok()?;
          let path = crate::icons::image_path(&bytes);
@@ -112,6 +151,7 @@ pub fn read(elements: &Elements, file: &str, home: Option<&Path>) -> (Images, Th
             url: url.to_owned(),
             path: path.clone(),
             ends,
+            video,
          };
          Some((picture, (path, bytes.into())))
       })
@@ -150,6 +190,15 @@ fn frame_ends(bytes: &[u8]) -> Result<Vec<u64>, String> {
    Ok(ends)
 }
 
+/// Whether the video at `path` is a `WebM`, else an MP4 or `QuickTime`. `None`
+/// for anything else.
+fn video_type(path: &Path) -> Option<bool> {
+   let mut start = [0; 8];
+   fs::File::open(path).ok()?.read_exact(&mut start).ok()?;
+   let webm = start.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]);
+   (webm || start.ends_with(b"ftyp")).then_some(webm)
+}
+
 /// Whether `bytes` are a still picture in a format read.
 fn known(bytes: &[u8]) -> bool {
    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
@@ -182,9 +231,9 @@ impl Layer {
    }
 
    /// The element, once the picture was read.
-   pub fn build(self, images: &Images) -> Option<RawAnyElement> {
+   pub fn build(self, images: &Images, window: usize) -> Option<RawAnyElement> {
       let url = self.url?;
-      let path = &images.iter().find(|picture| picture.url == url)?.path;
+      let picture = images.iter().find(|picture| picture.url == url)?;
       // The picture too, as a share of a box Discord gave no height is the
       // picture's own unless it is out of the flow.
       let fill = |s: &gpui::Style| {
@@ -196,19 +245,28 @@ impl Layer {
          fill(s);
          s.set(s.at.overflow_x, gpui::OVERFLOW_HIDDEN);
          s.set(s.at.overflow_y, gpui::OVERFLOW_HIDDEN);
+         if picture.video.is_some() {
+            // Until its first frame, else a translucent theme shows the desktop.
+            s.solid_background([0.0, 0.0, 0.0, 1.0]);
+         }
       });
-      if !crate::modal::set_div_id(&mut layer, path) {
+      if !crate::modal::set_div_id(&mut layer, &picture.path) {
          return None;
       }
-      let mut image = gpui::with_app(app()?, || {
-         gpui::image_styled(path, |s| {
-            fill(s);
-            s.lengths(&s.at.size, gpui::W_FULL);
-            for (field, radius) in s.at.corner_radii.into_iter().zip(self.radii) {
-               s.length(field, radius);
-            }
-         })
-      })?;
+      let app = app()?;
+      let mut image = if let Some(source) = &picture.video {
+         video(source, window, app)?
+      } else {
+         gpui::with_app(app, || {
+            gpui::image_styled(&picture.path, |s| {
+               fill(s);
+               s.lengths(&s.at.size, gpui::W_FULL);
+               for (field, radius) in s.at.corner_radii.into_iter().zip(self.radii) {
+                  s.length(field, radius);
+               }
+            })
+         })?
+      };
       gpui::push_any(&mut layer, &mut image);
       gpui::div_any(layer)
    }

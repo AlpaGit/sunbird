@@ -96,6 +96,8 @@ mod image;
 mod paint;
 mod path;
 mod region;
+#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+mod video;
 #[cfg(all(windows, x86_desktop))]
 pub mod sharp;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -483,6 +485,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          gray::install(ix);
          #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
          {
+            video::install(ix);
             lens::install(image, ix);
             voice_message::install(image, ix);
             #[cfg(windows)]

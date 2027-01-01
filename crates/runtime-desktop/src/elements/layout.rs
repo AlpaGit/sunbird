@@ -671,7 +671,7 @@ unsafe fn style(found: &Found, window: usize, div: *mut u8, depth: usize) {
    };
    let [before, after] =
       [Target::Before, Target::After].map(|ending| added(&sheet, stack, since, ending));
-   let before = picture.build(&sheet.images).into_iter().chain(before).collect::<Vec<_>>();
+   let before = picture.build(&sheet.images, window).into_iter().chain(before).collect::<Vec<_>>();
    let after = after.into_iter().collect::<Vec<_>>();
    let added = [before.len(), after.len()];
    if added == [0; 2] {

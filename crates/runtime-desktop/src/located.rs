@@ -387,6 +387,9 @@ pub static PICTURE_FRAMES: Locator<locate::paint::Frames> =
       locate::paint::frames(ix, ELEMENT_PAINTS.get(ix)?.image, &PICTURE.get(ix)?)
    });
 #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+pub static LOOP_VIDEO: Locator<locate::loop_video::LoopVideo> =
+   Locator::new("loop_video::loop_video", |ix| locate::loop_video::loop_video(ix));
+#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
 pub static MOUSE_INPUT: Locator<locate::mouse_input::MouseInput> =
    Locator::new("mouse_input::mouse_input", |ix| {
       let found = KEYSTROKE_DISPATCH.get(ix)?;
