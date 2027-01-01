@@ -2,6 +2,7 @@
 //! icon and a box into the scene. Each takes what a rule changes behind a
 //! pointer, so a hook can hand it a changed copy.
 
+#[cfg(x86_desktop)] use std::collections::BTreeSet;
 use std::collections::HashMap;
 
 use crate::{
@@ -277,6 +278,17 @@ pub struct Picture {
    pub image:  usize,
 }
 
+/// How `paint_image` picks a frame of a picture.
+#[cfg(x86_desktop)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Frames {
+   /// Its argument with the number of the frame.
+   pub index: usize,
+   /// Where the picture keeps its frames, from its `Arc`: a `SmallVec` of one
+   /// inline, its capacity, then while that is over 1 a pointer and a length.
+   pub at:    usize,
+}
+
 /// The arguments of `paint_image`, at `image`.
 ///
 /// The flag is the one it reads a byte of, and of the two left beside the
@@ -323,6 +335,82 @@ pub fn picture(ix: &Index<'_>, image: usize) -> Found<Picture> {
       gray,
       bounds,
       image: crate::one("paint_image's picture", &pictures)?,
+   })
+}
+
+/// The frames of the picture `paint_image`, at `image`, takes as `picture`
+/// says.
+///
+/// Its number is the one argument before the flag that it reads nothing
+/// through. They are kept at the one word it reads through the picture and
+/// tests for being over 1, as a `SmallVec`'s capacity is, with the two after it
+/// read too.
+#[cfg(x86_desktop)]
+pub fn frames(ix: &Index<'_>, image: usize, picture: &Picture) -> Found<Frames> {
+   let image = ix.func(image)?;
+   let steps = &image.steps()[..];
+   let corners = image_corners(ix, &image)?;
+   let numbers = (1..picture.gray)
+      .filter(|index| !picture.bounds.contains(index) && ![corners, picture.image].contains(index))
+      .filter(|&index| reads(ix, steps, index) == (0, false))
+      .collect::<Vec<_>>();
+   let index = picture.image;
+   let (mut read, mut tested) = (BTreeSet::new(), BTreeSet::new());
+   let mut through = |steps: &[Step], arg: Reg| {
+      let mut loaded = HashMap::<Reg, isize>::new();
+      flow::follow(ix.isa, steps, arg, |step, holds| {
+         match step.op {
+            Op::Cmp { reg, value: 1 | 2 } => tested.extend(loaded.get(&reg)),
+            Op::CmpMem {
+               base,
+               offset,
+               size: 8,
+               value: 1 | 2,
+            } if holds(base) => {
+               tested.insert(offset);
+            },
+            _ => {},
+         }
+         loaded.retain(|&reg, _| step.writes & 1 << reg == 0);
+         if let Op::Load {
+            reg,
+            base,
+            offset,
+            size: 8,
+         } = step.op
+            && holds(base)
+         {
+            read.insert(offset);
+            loaded.insert(reg, offset);
+         }
+      });
+   };
+   if let Some(arg) = ix.isa.arg(index) {
+      through(steps, arg);
+   } else {
+      let regs = regs_of(ix, steps);
+      for (at, step) in steps.iter().enumerate() {
+         if let Op::Load {
+            reg,
+            base,
+            offset,
+            size: 8,
+         } = step.op
+            && let Val::Stack(slot) = regs[at][usize::from(base)]
+            && stack_arg(ix, slot + offset) == Some(index)
+         {
+            through(&steps[at + 1..], reg);
+         }
+      }
+   }
+   let found = tested
+      .into_iter()
+      .filter(|at| read.contains(&(at + 8)) && read.contains(&(at + 16)))
+      .filter_map(|at| usize::try_from(at).ok())
+      .collect::<Vec<_>>();
+   Ok(Frames {
+      index: crate::one("paint_image's frame number", &numbers)?,
+      at:    crate::one("the picture's frames", &found)?,
    })
 }
 

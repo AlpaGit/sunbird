@@ -382,6 +382,11 @@ pub static PICTURE: Locator<locate::paint::Picture> = Locator::new("paint::pictu
    locate::paint::picture(ix, ELEMENT_PAINTS.get(ix)?.image)
 });
 #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+pub static PICTURE_FRAMES: Locator<locate::paint::Frames> =
+   Locator::new("paint::frames", |ix| {
+      locate::paint::frames(ix, ELEMENT_PAINTS.get(ix)?.image, &PICTURE.get(ix)?)
+   });
+#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
 pub static MOUSE_INPUT: Locator<locate::mouse_input::MouseInput> =
    Locator::new("mouse_input::mouse_input", |ix| {
       let found = KEYSTROKE_DISPATCH.get(ix)?;

@@ -53,7 +53,7 @@ type Icons = HashMap<&'static str, Box<[u8]>>;
 
 static ICONS: LazyLock<RwLock<Icons>> = LazyLock::new(|| RwLock::new(HashMap::new()));
 
-const IMAGES: &str = "sunbird/images/";
+pub const IMAGES: &str = "sunbird/images/";
 /// A theme's background images by asset path.
 pub type ThemeImages = Vec<(String, Arc<[u8]>)>;
 

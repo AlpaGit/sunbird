@@ -1,12 +1,13 @@
 //! `background-image`: a picture of the theme's drawn by GPUI's own image
 //! element, added first among a container's children so it lies under them.
 //!
-//! GPUI fits an image inside its box. [`paint`] widens it to cover the box, as
-//! CSS `background-size: cover` does.
+//! GPUI fits an image inside its box. `cover::paint` widens it to cover the
+//! box, as CSS `background-size: cover` does, and picks the frame of a GIF:
+//! GPUI plays one by drawing the window again at every refresh of the screen.
 
 use std::{
-   cell::Cell,
    fs,
+   io::Cursor,
    path::Path,
 };
 
@@ -19,11 +20,7 @@ use phoenix_themes::elements::{
    },
 };
 
-use super::{
-   INTS,
-   layout::absolute_word,
-   path::Stack,
-};
+use super::layout::absolute_word;
 use crate::{
    gpui::{
       self,
@@ -32,18 +29,28 @@ use crate::{
    icons::ThemeImages,
 };
 
-/// Each `url()` whose file was read, with the asset path it is served at.
-pub type Images = Vec<(String, String)>;
+/// The pictures whose files were read.
+pub type Images = Vec<Picture>;
 
-/// The ID of the box the picture fills, which [`paint`] knows it by.
-const LAYER: &str = "sunbird-background-image";
+#[derive(Clone, PartialEq, Eq)]
+pub struct Picture {
+   url:  String,
+   /// The asset path it is served at, and the ID of the box it fills.
+   path: String,
+   /// When each frame of a GIF ends, in milliseconds from its start. Empty
+   /// for a still picture.
+   ends: Vec<u64>,
+}
+
 /// The largest file read.
 const LARGEST: u64 = 32 << 20;
+/// The most a GIF's frames take decoded. GPUI keeps them all, and again on the
+/// GPU once shown.
+const MOST_DECODED: u64 = 256 << 20;
 
-/// The live `&mut App`, and the bounds among `paint_image`'s arguments.
 #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
 use crate::{
-   elements::gray::bounds,
+   elements::gray::supported,
    redraw::rendering_app as app,
 };
 
@@ -53,16 +60,18 @@ const fn app() -> Option<*mut std::ffi::c_void> {
 }
 
 #[cfg(not(all(x86_desktop, any(windows, target_os = "linux"))))]
-const fn bounds() -> Option<[usize; 2]> {
-   None
+const fn supported() -> bool {
+   false
 }
 
 /// Whether `sheet` gives a container a background image.
 pub fn wanted(sheet: &Sheet) -> bool {
-   sheet
-      .rules
-      .iter()
-      .any(|rule| rule.props.iter().any(|prop| matches!(prop, Prop::BackgroundImage(_))))
+   sheet.rules.iter().any(|rule| {
+      rule
+         .props
+         .iter()
+         .any(|prop| matches!(prop, Prop::BackgroundImage(_)))
+   })
 }
 
 /// Reads the pictures `elements` name, those inside the folder of theme
@@ -72,7 +81,7 @@ pub fn read(elements: &Elements, file: &str, home: Option<&Path>) -> (Images, Th
    if images.is_empty() {
       return Default::default();
    }
-   if bounds().is_none() {
+   if !supported() {
       log::warn!("element rules: {file}: background-image is not drawn on this build");
       return Default::default();
    }
@@ -83,25 +92,65 @@ pub fn read(elements: &Elements, file: &str, home: Option<&Path>) -> (Images, Th
          return Err(format!("larger than {} MiB", LARGEST >> 20));
       }
       let bytes = fs::read(&path).map_err(|err| err.to_string())?;
-      if !known(&bytes) {
-         return Err("not a PNG, JPEG or WebP picture".to_owned());
-      }
-      Ok(bytes)
+      let ends = if bytes.starts_with(b"GIF8") {
+         frame_ends(&bytes)?
+      } else if known(&bytes) {
+         Vec::new()
+      } else {
+         return Err("not a PNG, JPEG, WebP or GIF picture".to_owned());
+      };
+      Ok((bytes, ends))
    };
    images
       .into_iter()
       .filter_map(|url| {
-         let bytes = picture(url)
+         let (bytes, ends) = picture(url)
             .inspect_err(|err| log::warn!("element rules: {file}: background-image {url}: {err}"))
             .ok()?;
          let path = crate::icons::image_path(&bytes);
-         Some(((url.to_owned(), path.clone()), (path, bytes.into())))
+         let picture = Picture {
+            url: url.to_owned(),
+            path: path.clone(),
+            ends,
+         };
+         Some((picture, (path, bytes.into())))
       })
       .unzip()
 }
 
-/// Whether `bytes` are a picture in a format read. A GIF is not yet: GPUI keeps
-/// every frame of one decoded.
+/// When each frame of the GIF in `bytes` ends, empty for one with a single
+/// frame. Read with the crate Discord decodes it with, so both count the same
+/// frames.
+fn frame_ends(bytes: &[u8]) -> Result<Vec<u64>, String> {
+   let mut options = gif::DecodeOptions::new();
+   options.skip_frame_decoding(true);
+   let mut decoder = options
+      .read_info(Cursor::new(bytes))
+      .map_err(|err| err.to_string())?;
+   let frame = u64::from(decoder.width()) * u64::from(decoder.height()) * 4;
+   let (mut ends, mut end) = (Vec::new(), 0);
+   while let Some(info) = decoder.next_frame_info().map_err(|err| err.to_string())? {
+      // As browsers do, a delay under 20 ms plays as 100.
+      end += if info.delay < 2 {
+         100
+      } else {
+         u64::from(info.delay) * 10
+      };
+      ends.push(end);
+      if ends.len() as u64 * frame > MOST_DECODED {
+         return Err(format!(
+            "its frames take over {} MiB decoded: make it smaller or shorter",
+            MOST_DECODED >> 20
+         ));
+      }
+   }
+   if ends.len() < 2 {
+      ends.clear();
+   }
+   Ok(ends)
+}
+
+/// Whether `bytes` are a still picture in a format read.
 fn known(bytes: &[u8]) -> bool {
    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
       || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
@@ -135,7 +184,7 @@ impl Layer {
    /// The element, once the picture was read.
    pub fn build(self, images: &Images) -> Option<RawAnyElement> {
       let url = self.url?;
-      let (_, path) = images.iter().find(|(named, _)| *named == url)?;
+      let path = &images.iter().find(|picture| picture.url == url)?.path;
       // The picture too, as a share of a box Discord gave no height is the
       // picture's own unless it is out of the flow.
       let fill = |s: &gpui::Style| {
@@ -148,7 +197,7 @@ impl Layer {
          s.set(s.at.overflow_x, gpui::OVERFLOW_HIDDEN);
          s.set(s.at.overflow_y, gpui::OVERFLOW_HIDDEN);
       });
-      if !crate::modal::set_div_id(&mut layer, LAYER) {
+      if !crate::modal::set_div_id(&mut layer, path) {
          return None;
       }
       let mut image = gpui::with_app(app()?, || {
@@ -165,59 +214,240 @@ impl Layer {
    }
 }
 
-type Bounds = [f32; 4];
-
-thread_local! {
-   static COVER: Cell<[Bounds; 2]> = const { Cell::new([[0.0; 4]; 2]) };
-}
-
-/// Widens a background image among the arguments of `paint_image` to cover
-/// its box.
-///
-/// # Safety
-/// `x` are the arguments of Discord's call of `paint_image`.
-pub unsafe fn paint(stack: Stack<'_>, x: &mut [usize; INTS]) {
-   let own = stack.len().checked_sub(1).and_then(|last| stack.name(last));
-   let Some(at) = bounds().filter(|_| own == Some(LAYER.as_bytes())) else {
-      return;
+#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+pub mod cover {
+   use std::{
+      cell::Cell,
+      ffi::c_void,
+      sync::{
+         OnceLock,
+         mpsc::{
+            self,
+            Sender,
+         },
+      },
+      time::{
+         Duration,
+         Instant,
+      },
    };
-   // SAFETY: the locator checked that these arguments are read as `Bounds`.
-   let [shown, all] = at.map(|index| unsafe { (x[index] as *const Bounds).read_unaligned() });
-   COVER.with(|cell| {
-      cell.set([shown, cover(shown, all)]);
-      let first = cell.as_ptr().cast::<Bounds>();
-      x[at[0]] = first.expose_provenance();
-      x[at[1]] = first.wrapping_add(1).expose_provenance();
-   });
-}
 
-/// `picture` at the size that covers `within`, centered on it.
-fn cover(within: Bounds, picture: Bounds) -> Bounds {
-   let [left, top, width, height] = within;
-   let [_, _, wide, tall] = picture;
-   if wide <= 0.0 || tall <= 0.0 {
-      return picture;
+   use crate::{
+      elements::{
+         INTS,
+         gray,
+         path::Stack,
+         sheet,
+      },
+      gpui::now_ms,
+      icons::IMAGES,
+      redraw::{
+         self,
+         Target,
+      },
+   };
+
+   type Bounds = [f32; 4];
+
+   thread_local! {
+      static COVER: Cell<[Bounds; 2]> = const { Cell::new([[0.0; 4]; 2]) };
    }
-   let scale = (width / wide).max(height / tall);
-   let (wide, tall) = (wide * scale, tall * scale);
-   [
-      left + (width - wide) / 2.0,
-      top + (height - tall) / 2.0,
-      wide,
-      tall,
-   ]
+
+   /// Widens a background image among the arguments of `paint_image` to cover
+   /// its box, and has it paint the frame a GIF is at.
+   ///
+   /// # Safety
+   /// `x` are the arguments of Discord's call of `paint_image`.
+   pub unsafe fn paint(stack: Stack<'_>, x: &mut [usize; INTS]) {
+      let own = stack.len().checked_sub(1).and_then(|last| stack.name(last));
+      let (Some(at), Some(path)) = (
+         gray::picture(),
+         own.filter(|name| name.starts_with(IMAGES.as_bytes())),
+      ) else {
+         return;
+      };
+      // SAFETY: the locator checked that these arguments are read as `Bounds`.
+      let [shown, all] = at
+         .bounds
+         .map(|index| unsafe { (x[index] as *const Bounds).read_unaligned() });
+      COVER.with(|cell| {
+         cell.set([shown, cover(shown, all)]);
+         let first = cell.as_ptr().cast::<Bounds>();
+         x[at.bounds[0]] = first.expose_provenance();
+         x[at.bounds[1]] = first.wrapping_add(1).expose_provenance();
+      });
+      let Some(sheet) = sheet(|_| true) else {
+         return;
+      };
+      let picture = sheet
+         .images
+         .iter()
+         .find(|picture| picture.path.as_bytes() == path);
+      let Some(ends) = picture
+         .map(|picture| &picture.ends)
+         .filter(|ends| !ends.is_empty())
+      else {
+         return;
+      };
+      let Some(frames) = gray::frames() else {
+         return;
+      };
+      // SAFETY: the picture's live `Arc`, which the call hands over.
+      if unsafe { count(x[at.image] as *const u8, frames.at) } != ends.len() {
+         return;
+      }
+      let (frame, left) = frame_at(ends, now_ms());
+      x[frames.index] = frame;
+      // SAFETY: the window being painted, on its thread.
+      unsafe { redraw::capture(Target::Background, x[0] as *mut c_void) };
+      redraw_in(left);
+   }
+
+   /// `picture` at the size that covers `within`, centered on it.
+   fn cover(within: Bounds, picture: Bounds) -> Bounds {
+      let [left, top, width, height] = within;
+      let [_, _, wide, tall] = picture;
+      if wide <= 0.0 || tall <= 0.0 {
+         return picture;
+      }
+      let scale = (width / wide).max(height / tall);
+      let (wide, tall) = (wide * scale, tall * scale);
+      [
+         left + (width - wide) / 2.0,
+         top + (height - tall) / 2.0,
+         wide,
+         tall,
+      ]
+   }
+
+   /// The frame showing at `now`, and how long it still does.
+   fn frame_at(ends: &[u64], now: u64) -> (usize, Duration) {
+      let now = now % ends.last().copied().unwrap_or(1).max(1);
+      let frame = ends.partition_point(|&end| end <= now);
+      let left = ends.get(frame).map_or(0, |end| end - now);
+      (frame, Duration::from_millis(left))
+   }
+
+   /// How many frames the picture at `image` holds, its `SmallVec` at `at`:
+   /// painting one past its last ends Discord.
+   ///
+   /// # Safety
+   /// `image` is a live `Arc<RenderImage>`, and `at` was decoded from it.
+   const unsafe fn count(image: *const u8, at: usize) -> usize {
+      // SAFETY: the vector's words. The last is its length once its frames are
+      // on the heap, and part of its inline frame before.
+      let [capacity, _, len] = unsafe { image.add(at).cast::<[usize; 3]>().read_unaligned() };
+      if capacity > 1 { len } else { capacity }
+   }
+
+   /// Draws the views with a GIF again in `left`, or sooner if one painted
+   /// meanwhile is due before. Nothing painted, as while the window is
+   /// minimized, asks for nothing.
+   fn redraw_in(left: Duration) {
+      static WORKER: OnceLock<Sender<Instant>> = OnceLock::new();
+      let worker = WORKER.get_or_init(|| {
+         let (tx, rx) = mpsc::channel::<Instant>();
+         let spawned = std::thread::Builder::new()
+            .name("sunbird-background".to_owned())
+            .spawn(move || {
+               while let Ok(mut due) = rx.recv() {
+                  while let Ok(other) =
+                     rx.recv_timeout(due.saturating_duration_since(Instant::now()))
+                  {
+                     due = due.min(other);
+                  }
+                  redraw::invalidate(&[Target::Background]);
+               }
+            });
+         if let Err(err) = spawned {
+            log::warn!("element rules: no thread to play a background GIF: {err}");
+         }
+         tx
+      });
+      let _ = worker.send(Instant::now() + left);
+   }
+
+   #[cfg(test)]
+   mod tests {
+      use super::*;
+
+      #[test]
+      fn a_picture_covers_its_box_in_its_own_shape() {
+         // A 2:1 picture fitted in a square fills its width, then its height.
+         let square = [10.0, 20.0, 100.0, 100.0];
+         assert_eq!(cover(square, [10.0, 45.0, 100.0, 50.0]), [
+            -40.0, 20.0, 200.0, 100.0
+         ]);
+         assert_eq!(cover(square, [35.0, 20.0, 50.0, 100.0]), [
+            10.0, -30.0, 100.0, 200.0
+         ]);
+         assert_eq!(cover(square, square), square);
+      }
+
+      #[test]
+      fn a_gif_shows_each_frame_for_its_time_and_starts_over() {
+         let at = |now| {
+            let (frame, left) = frame_at(&[50, 150, 350], now);
+            (frame, left.as_millis())
+         };
+         assert_eq!([0, 49, 50, 149, 150, 349].map(at), [
+            (0, 50),
+            (0, 1),
+            (1, 100),
+            (1, 1),
+            (2, 200),
+            (2, 1)
+         ]);
+         assert_eq!(at(350), (0, 50));
+         assert_eq!(at(350 * 7 + 60), (1, 90));
+      }
+
+      #[test]
+      fn frames_are_counted_inline_and_on_the_heap() {
+         let held = |words: [usize; 4]| unsafe { count(words.as_ptr().cast(), 8) };
+         assert_eq!(held([9, 128, 0x7F00_1000, 120]), 120);
+         assert_eq!(held([9, 1, 0x7F00_1000, 120]), 1);
+      }
+   }
 }
 
 #[cfg(test)]
 mod tests {
-   use super::cover;
+   use super::frame_ends;
+
+   /// A GIF of `side` squared with a frame for each of `delays`.
+   fn gif(side: u16, delays: &[u16]) -> Vec<u8> {
+      let mut out = Vec::new();
+      let mut encoder =
+         gif::Encoder::new(&mut out, side, side, &[0, 0, 0, 9, 9, 9]).expect("header");
+      for &delay in delays {
+         let frame = gif::Frame {
+            width: 1,
+            height: 1,
+            delay,
+            buffer: [1_u8].as_slice().into(),
+            ..gif::Frame::default()
+         };
+         encoder.write_frame(&frame).expect("frame");
+      }
+      drop(encoder);
+      out
+   }
 
    #[test]
-   fn a_picture_covers_its_box_in_its_own_shape() {
-      // A 2:1 picture fitted in a square fills its width, then its height.
-      let square = [10.0, 20.0, 100.0, 100.0];
-      assert_eq!(cover(square, [10.0, 45.0, 100.0, 50.0]), [-40.0, 20.0, 200.0, 100.0]);
-      assert_eq!(cover(square, [35.0, 20.0, 50.0, 100.0]), [10.0, -30.0, 100.0, 200.0]);
-      assert_eq!(cover(square, square), square);
+   fn a_gifs_frames_end_at_the_sum_of_its_delays() {
+      assert_eq!(frame_ends(&gif(2, &[5, 0, 20])), Ok(vec![50, 150, 350]));
+      assert_eq!(frame_ends(&gif(2, &[5])), Ok(Vec::new()));
+      assert!(frame_ends(b"GIF89a").is_err());
+   }
+
+   #[test]
+   fn a_gif_too_large_decoded_is_refused() {
+      // 16 MiB a frame.
+      assert_eq!(
+         frame_ends(&gif(2048, &[5; 16])).map(|ends| ends.len()),
+         Ok(16)
+      );
+      assert!(frame_ends(&gif(2048, &[5; 17])).is_err());
    }
 }

@@ -2371,6 +2371,17 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(x86_desktop)]
    Locator {
+      name:     "picture frames",
+      families: DESKTOP,
+      run:      |ix| {
+         on_profiles_target(ix, || {
+            let image = paint::paints(ix)?.image;
+            paint::frames(ix, image, &paint::picture(ix, image)?).map(|found| format!("{found:x?}"))
+         })
+      },
+   },
+   #[cfg(x86_desktop)]
+   Locator {
       name:     "picture draw",
       families: DESKTOP,
       run:      |ix| {

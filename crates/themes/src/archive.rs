@@ -110,7 +110,7 @@ fn unpack(stage: &Path, bytes: &[u8]) -> io::Result<()> {
          let ext = leaf.rsplit_once('.').map_or("", |(_, ext)| ext);
          if !matches!(
             ext.to_ascii_lowercase().as_str(),
-            "ttf" | "otf" | "ttc" | "png" | "jpg" | "jpeg" | "webp"
+            "ttf" | "otf" | "ttc" | "png" | "jpg" | "jpeg" | "webp" | "gif"
          ) {
             continue;
          }
@@ -196,6 +196,7 @@ mod tests {
          ("pack/fonts/sub/a.ttf", b"font"),
          ("pack/images/sky.png", b"sky"),
          ("pack/images/sky.webp", b"sky"),
+         ("pack/images/sky.gif", b"sky"),
          ("pack/.gitignore", b"ignored"),
          ("pack/extra.exe", b"ignored"),
       ]);
@@ -208,6 +209,7 @@ mod tests {
       assert_eq!(fs::read(dir.join("Blue/fonts/sub/a.ttf")).unwrap(), b"font");
       assert_eq!(fs::read(dir.join("Blue/images/sky.png")).unwrap(), b"sky");
       assert_eq!(fs::read(dir.join("Blue/images/sky.webp")).unwrap(), b"sky");
+      assert_eq!(fs::read(dir.join("Blue/images/sky.gif")).unwrap(), b"sky");
       assert!(!dir.join("Blue/extra.exe").exists());
       for file in ["Blue/theme.json", "Blue-2/main.css"] {
          let cfg = ThemeConfig {

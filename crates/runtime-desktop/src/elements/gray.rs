@@ -6,7 +6,10 @@
 use std::sync::OnceLock;
 
 use phoenix_runtime::Decoration;
-use phoenix_sigs::locate::paint::Picture;
+use phoenix_sigs::locate::paint::{
+   Frames,
+   Picture,
+};
 
 use super::{
    INTS,
@@ -14,6 +17,7 @@ use super::{
 };
 
 static PICTURE: OnceLock<Picture> = OnceLock::new();
+static FRAMES: OnceLock<Frames> = OnceLock::new();
 
 #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
 pub fn install(ix: &crate::located::LazyIndex<'_>) {
@@ -23,11 +27,22 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
       },
       Err(err) => log::warn!("gray pictures: {err}"),
    }
+   match crate::located::PICTURE_FRAMES.get(ix) {
+      Ok(frames) => {
+         let _ = FRAMES.set(frames);
+      },
+      Err(err) => log::warn!("background GIFs: {err}, they stay at their first frame"),
+   }
 }
 
-/// The two `&Bounds` among the arguments of `paint_image`.
-pub fn bounds() -> Option<[usize; 2]> {
-   PICTURE.get().map(|picture| picture.bounds)
+/// The arguments of `paint_image`.
+pub fn picture() -> Option<&'static Picture> {
+   PICTURE.get()
+}
+
+/// How `paint_image` picks a frame, where that was found.
+pub fn frames() -> Option<&'static Frames> {
+   FRAMES.get()
 }
 
 pub fn supported() -> bool {

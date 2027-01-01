@@ -49,6 +49,9 @@ pub enum Target {
    Lens,
    #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
    VoiceMessage,
+   /// A view with a theme's animated background image.
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   Background,
 }
 
 /// Work for [`with_app`], handed the live `&mut App`.
