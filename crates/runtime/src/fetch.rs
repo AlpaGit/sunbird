@@ -58,7 +58,17 @@ pub struct Response {
 
 /// The body of a 2xx answer to a GET.
 pub fn get(url: &str) -> Result<Vec<u8>, FetchError> {
-   get_with(url, Vec::new())
+   get_with(url, Vec::new()).or_else(|err| {
+      // A 404 is the site's own answer, which the mirror would repeat.
+      if matches!(err, FetchError::Status { status: 404, .. }) {
+         return Err(err);
+      }
+      let Some(mirror) = crate::update::mirrored(url) else {
+         return Err(err);
+      };
+      log::info!("{err}, trying {mirror}");
+      get_with(&mirror, Vec::new()).map_err(|_| err)
+   })
 }
 
 /// [`get`] with request headers.

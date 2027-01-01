@@ -39,6 +39,8 @@ Open [sunbird.tools](https://sunbird.tools/) and pick your platform. The install
   curl -fsSL https://assets.sunbird.tools/plugins/install-discord.sh | sh
   ```
 
+If your network blocks `sunbird.tools`, run the same command with `https://sunbird-tools.github.io/mirror/plugins/install-discord.sh`, a [copy](https://github.com/sunbird-tools/mirror) of the same files. Installed copies of Sunbird switch to it by themselves.
+
 If your Discord version is unsupported, the desktop installer warns you and offers the recommended version for your Sunbird channel. You can also keep the unsupported version or cancel.
 
 After installing, open Discord through Sunbird and go to Settings → Sunbird. There you can toggle plugins, change their settings, install plugins from a URL or a file, edit their code, and open the JavaScript console. On desktop, `Ctrl+Shift+X` opens DevTools (`Cmd+Shift+X` on macOS).

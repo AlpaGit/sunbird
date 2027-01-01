@@ -412,8 +412,10 @@ case \$icon in
 esac
 # Empty for Sunbird's mark, so copies from before the setting need no rebuild.
 icon_stamp=\$icon\${icns:+ \${icns##*/}}
-base=\$site
-[ "\$channel" = prerelease ] && base=\$site/prerelease
+host=\$site
+path=
+[ "\$channel" = prerelease ] && path=/prerelease
+base=\$host\$path
 # Prerelease loaders carry -pre. in their version, so a loader from the other
 # channel is replaced even with updates off.
 case \$(cat "\$home/version" 2>/dev/null) in
@@ -423,8 +425,23 @@ esac
 manifest= version= updated=
 if [ "\${1:-}" = --update ] || ! loader_fits || [ "\$have" != "\$channel" ] ||
    [ "\$auto_update" != false ]; then
-   manifest=\$(fetch --max-time 5 "\$base/version.json")
-   version=\$(printf '%s\\n' "\$manifest" | sed -n 's/.*"loader": *"\([^"]*\)".*/\1/p')
+   read_manifest() {
+      manifest=\$(fetch --max-time 5 "\$base/version.json")
+      version=\$(printf '%s\\n' "\$manifest" | sed -n 's/.*"loader": *"\([^"]*\)".*/\1/p')
+   }
+   read_manifest
+   # The same files on GitHub Pages' own host (sunbird-tools/mirror), for a
+   # network whose DNS or web filter blocks the site. The mirror can lag behind,
+   # so it never brings back an older loader.
+   if [ -z "\$version" ] && [ "\$site" = https://assets.sunbird.tools ]; then
+      host=https://sunbird-tools.github.io/mirror
+      base=\$host\$path
+      read_manifest
+      installed=\$(cat "\$home/version" 2>/dev/null)
+      if loader_fits && [ "\$have" = "\$channel" ] && version_gt "\${installed%%-*}" "\${version%%-*}"; then
+         manifest= version=
+      fi
+   fi
 fi
 # A changed installer on the site rewrites this launcher, and the new one
 # carries on with this start. Any failure keeps this one.
@@ -470,7 +487,7 @@ case \$old in
          *[!A-Za-z0-9.-]*) ;;
          *)
             version=\${rest%% *} want=\${rest#* }
-            from=\$site/loaders/\$release/libphoenix-macos-\$arch.dylib
+            from=\$host/loaders/\$release/libphoenix-macos-\$arch.dylib
             ;;
       esac
       ;;

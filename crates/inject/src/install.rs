@@ -109,7 +109,7 @@ impl Progress {
 /// Only Discord's own packages for this computer with a SHA-256 are listed.
 pub fn builds(pins: Option<&str>, platform: &str) -> Vec<Build> {
    let (pins, latest) = thread::scope(|scope| {
-      let pinned = scope.spawn(|| crate::http::text(pins?, Duration::from_secs(10)).ok());
+      let pinned = scope.spawn(|| crate::http::pins(pins?));
       let latest = CHANNELS.map(|channel| {
          scope.spawn(move || {
             let url = format!(

@@ -47,6 +47,9 @@ pub const SITE: &str = "https://sunbird.tools/";
 /// The stable channel's assets. Every channel's URL is built from this by
 /// [`Channel::assets`]; use [`assets`] for the running install's.
 pub const ASSETS: &str = "https://assets.sunbird.tools/";
+/// The same files on GitHub Pages' own host (sunbird-tools/mirror), for
+/// networks whose DNS or web filter blocks sunbird.tools.
+const MIRROR: &str = "https://sunbird-tools.github.io/mirror/";
 /// The released Windows launchers. Google Safe Browsing flagged the whole site
 /// for serving them unsigned, so GitHub serves them until they are signed.
 pub const RELEASES: &str = "https://github.com/sunbird-tools/sunbird/releases/latest/download/";
@@ -55,6 +58,18 @@ pub const RELEASES: &str = "https://github.com/sunbird-tools/sunbird/releases/la
 /// ([`discord_builds`]), and stable phones always do
 /// ([`Channel::android_builds`]).
 pub const DISCORD_BUILDS: &str = "https://update.sunbird.tools/discord.json";
+
+/// Where else the file at `url` is served, when it is one of Sunbird's own.
+pub(crate) fn mirrored(url: &str) -> Option<String> {
+   if url == DISCORD_BUILDS {
+      // What the worker itself serves.
+      return Some(
+         "https://raw.githubusercontent.com/sunbird-tools/sunbird/main/web/discord.json".to_owned(),
+      );
+   }
+   url.strip_prefix(ASSETS)
+      .map(|path| format!("{MIRROR}{path}"))
+}
 
 /// Where `bundle-plugins.ts` reads the version from the loader the site ships.
 #[used]
@@ -1867,6 +1882,17 @@ mod tests {
       assert_eq!(pinned_channel(&LoaderUpdates::Development(None)), None);
       let err = select_channel(Channel::Prerelease).unwrap_err();
       assert!(err.contains("cannot switch"), "{err}");
+   }
+
+   #[test]
+   fn mirrors_only_sunbirds_own_files() {
+      assert_eq!(
+         mirrored("https://assets.sunbird.tools/prerelease/version.json").as_deref(),
+         Some("https://sunbird-tools.github.io/mirror/prerelease/version.json")
+      );
+      assert!(mirrored(DISCORD_BUILDS).is_some());
+      assert_eq!(mirrored("https://example.com/version.json"), None);
+      assert_eq!(mirrored(&format!("{MIRROR}version.json")), None);
    }
 
    #[test]

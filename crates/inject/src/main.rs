@@ -109,7 +109,11 @@ mod windows {
    } else {
       "sunbird-windows-x86_64.exe"
    };
-   const SITE: &str = "https://assets.sunbird.tools";
+   pub const SITE: &str = "https://assets.sunbird.tools";
+   /// The same files on GitHub Pages' own host (sunbird-tools/mirror), for when
+   /// releases are out of reach too and for what none carries: the prerelease
+   /// channel and `discord.json`.
+   pub const MIRROR: &str = "https://sunbird-tools.github.io/mirror";
    /// The released launchers. Google Safe Browsing flagged the whole site for
    /// serving them unsigned, so GitHub serves them until they are signed. A
    /// release also carries `version.json` and the Windows loaders, for a
@@ -780,7 +784,7 @@ mod windows {
 
    fn discord_pins(channel: Channel) -> Option<String> {
       let base = channel.base(&site().ok()?);
-      crate::http::text(&format!("{base}/discord.json"), Duration::from_secs(10)).ok()
+      crate::http::pins(&format!("{base}/discord.json"))
    }
 
    fn offer_pin(build: &str, pin: &str, action: &str, detail: &str) -> Choice {
@@ -1581,8 +1585,8 @@ mod windows {
 
    /// Copies this launcher into `home`, adds its shortcuts once, and brings
    /// the launcher and `phoenix.dll` up to the site's versions, read from the
-   /// latest GitHub release when the site can't be reached. A failed update
-   /// keeps what is already there, so Sunbird still starts offline.
+   /// latest GitHub release or the site's mirror when the site can't be
+   /// reached. A failed update keeps what is already there, so Sunbird still starts offline.
    /// `None` when a newer launcher took over the start. A loader from another
    /// channel than the one `asked` or saved is replaced even with updates off,
    /// and a Discord build in `app` the newest loader no longer runs on gets
@@ -1635,6 +1639,9 @@ mod windows {
       }
       let refresh = |origin: &Origin| -> misstep::Result<bool> {
          let manifest = crate::http::text(&origin.manifest, Duration::from_secs(10))?;
+         if !switching && dll.is_file() && origin.behind(&manifest, installed.trim()) {
+            return Ok(true);
+         }
          // A failed self-update never stops Discord from starting with this
          // launcher.
          if auto
@@ -1683,11 +1690,14 @@ mod windows {
          refresh(&Origin::site(&root, channel)).or_else(|err| {
             // A filter that answers for the site usually lets GitHub through.
             // The site's own error is the one worth showing.
-            if root == SITE && channel == Channel::Stable && !CANCELED.load(Ordering::Relaxed) {
-               refresh(&Origin::releases()).map_err(|_| err)
-            } else {
-               Err(err)
+            if root != SITE {
+               return Err(err);
             }
+            Origin::fallbacks(channel)
+               .iter()
+               .filter(|_| !CANCELED.load(Ordering::Relaxed))
+               .find_map(|origin| refresh(origin).ok())
+               .ok_or(err)
          })
       });
       match updated {
@@ -1711,7 +1721,7 @@ mod windows {
    /// which takes the newest loader as before.
    fn waiting_for(site: &str, build: Option<&str>) -> Option<String> {
       let build = build?;
-      let pins = crate::http::text(&format!("{site}/discord.json"), Duration::from_secs(10)).ok()?;
+      let pins = crate::http::pins(&format!("{site}/discord.json"))?;
       let pin = crate::loaders::pinned(&pins, PLATFORM)?;
       crate::loaders::older(build, pin).then(|| pin.to_owned())
    }
@@ -1857,7 +1867,7 @@ mod windows {
          Self {
             manifest: format!("{site}/version.json"),
             // A local test site serves its own launcher.
-            launcher: if site == SITE {
+            launcher: if site == SITE || site == MIRROR {
                format!("{RELEASES}/{LAUNCHER_ASSET}")
             } else {
                format!("{site}/plugins/{LAUNCHER_ASSET}")
@@ -1880,6 +1890,23 @@ mod windows {
             kept:     TAGGED.to_owned(),
             site:     None,
          }
+      }
+
+      /// Where `channel` comes from when its site can't be reached, in order.
+      /// The latest release is never behind, and is always stable.
+      fn fallbacks(channel: Channel) -> Vec<Self> {
+         let mirror = Self::site(MIRROR, channel);
+         match channel {
+            Channel::Stable => vec![Self::releases(), mirror],
+            Channel::Prerelease => vec![mirror],
+         }
+      }
+
+      /// Whether this is the mirror and its `manifest` lists an older loader
+      /// than `installed`, since it can lag behind the site.
+      fn behind(&self, manifest: &str, installed: &str) -> bool {
+         self.manifest.starts_with(MIRROR)
+            && loader_version(manifest).is_some_and(|version| version < installed)
       }
    }
 
@@ -2103,6 +2130,28 @@ mod windows {
             format!("https://assets.sunbird.tools/prerelease/plugins/{EXE}")
          );
          assert_eq!(pre.kept, stable.kept);
+
+         let [mirror] = &Origin::fallbacks(Channel::Prerelease)[..] else {
+            panic!("prerelease has only the mirror");
+         };
+         assert_eq!(
+            mirror.manifest,
+            "https://sunbird-tools.github.io/mirror/prerelease/version.json"
+         );
+         let listed = r#"{"loader": "2026.12.20.0000-abc-pre.1"}"#;
+         assert!(mirror.behind(listed, "2026.12.31.0135-def-pre.2"));
+         assert!(!mirror.behind(listed, "2026.12.19.0000-def-pre.2"));
+         assert!(!pre.behind(listed, "2026.12.31.0135-def-pre.2"));
+         let [releases, mirror] = &Origin::fallbacks(Channel::Stable)[..] else {
+            panic!("stable has releases, then the mirror");
+         };
+         assert_eq!(releases.manifest, format!("{LATEST}/version.json"));
+         assert_eq!(
+            mirror.manifest,
+            "https://sunbird-tools.github.io/mirror/version.json"
+         );
+         // The site serves no launcher, so neither does its mirror.
+         assert_eq!(mirror.launcher, stable.launcher);
 
          let local = Origin::site("http://127.0.0.1:8080", Channel::Stable);
          assert_eq!(local.launcher, format!("http://127.0.0.1:8080/plugins/{EXE}"));

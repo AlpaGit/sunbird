@@ -345,6 +345,20 @@ pub fn text(url: &str, limit: Duration) -> misstep::Result<String> {
    Ok(String::from_utf8(body).context("the response is not UTF-8")?)
 }
 
+/// The `discord.json` at `url`, from the site's mirror when the site can't be
+/// reached.
+pub fn pins(url: &str) -> Option<String> {
+   use crate::windows::{
+      MIRROR,
+      SITE,
+   };
+
+   let limit = Duration::from_secs(10);
+   text(url, limit)
+      .ok()
+      .or_else(|| text(&format!("{MIRROR}{}", url.strip_prefix(SITE)?), limit).ok())
+}
+
 /// Writes `url`'s body to `dest`, allowing each network operation `limit`,
 /// until `cancel` is set.
 pub fn download(
