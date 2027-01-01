@@ -57,6 +57,7 @@ use crate::{
       Hook,
       InEffect,
       guard,
+      image,
       inspecting,
       lays_out,
       path::{
@@ -600,18 +601,17 @@ unsafe fn paint_over(div: *mut u8) {
    }
 }
 
-/// Child `index`'s place among the `count` of a container, `added` a
-/// `::before` first and an `::after` last: none for those, which CSS does not
-/// count.
-fn place(index: usize, count: usize, [before, after]: [bool; 2]) -> Option<(u32, u32)> {
-   let ours = (before && index == 0) || (after && index + 1 == count);
-   let total = count.saturating_sub(usize::from(before) + usize::from(after));
+/// Child `index`'s place among the `count` of a container, `added` so many
+/// first and last: none for those, which CSS does not count.
+fn place(index: usize, count: usize, [before, after]: [usize; 2]) -> Option<(u32, u32)> {
+   let total = count.saturating_sub(before + after);
    let number = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
-   (!ours).then(|| (number(index + 1 - usize::from(before)), number(total)))
+   let place = index.checked_sub(before).filter(|&place| place < total)?;
+   Some((number(place + 1), number(total)))
 }
 
 /// Writes the rules that match the `Div` whose frame is `depth`, and adds its
-/// `::before` and `::after`.
+/// background image, `::before` and `::after`.
 ///
 /// # Safety
 /// `window` is the live window and `div` the `Div` it is laying out, which
@@ -635,6 +635,7 @@ unsafe fn style(found: &Found, window: usize, div: *mut u8, depth: usize) {
    let base = LazyCell::new(|| unsafe { Boxed::open(base, found) });
    let mut hover = None;
    let mut pressed = None;
+   let mut picture = image::Layer::default();
    let styled = container(stack, depth, has_id, |rule| {
       let region = rule.props.iter().rev().find_map(|prop| {
          match prop {
@@ -643,6 +644,9 @@ unsafe fn style(found: &Found, window: usize, div: *mut u8, depth: usize) {
          }
       });
       pressed = region.or(pressed);
+      if rule.block == Block::Set {
+         picture.read(&rule.props);
+      }
       let boxed = match rule.block {
          Block::Set => base.as_ref(),
          Block::Hover if has_id => {
@@ -667,11 +671,12 @@ unsafe fn style(found: &Found, window: usize, div: *mut u8, depth: usize) {
    };
    let [before, after] =
       [Target::Before, Target::After].map(|ending| added(&sheet, stack, since, ending));
-   let added = [before.is_some(), after.is_some()];
-   if added == [false; 2] {
+   let before = picture.build(&sheet.images).into_iter().chain(before).collect::<Vec<_>>();
+   let after = after.into_iter().collect::<Vec<_>>();
+   let added = [before.len(), after.len()];
+   if added == [0; 2] {
       return;
    }
-   let (before, after) = (before.into_iter().collect(), after.into_iter().collect());
    // SAFETY: the caller's `Div`, whose children are not read yet.
    unsafe { crate::views::fill(div, before, after, false) };
    let _ = FRAMES.try_with(|frames| {
@@ -1077,7 +1082,7 @@ fn definite_word(len: Len) -> Option<u64> {
 
 /// A border, corner or font size, which GPUI holds as an `AbsoluteLength`:
 /// no share of the parent.
-fn absolute_word(len: Len) -> Option<u64> {
+pub(super) fn absolute_word(len: Len) -> Option<u64> {
    matches!(len, Len::Px(_) | Len::Dpx(_)).then(|| length_word(len))
 }
 
@@ -1360,6 +1365,7 @@ mod tests {
       let elements = Arc::new(ThemeSpec::parse_css(css).elements());
       IN_EFFECT.set(Some(Rc::new(InEffect {
          elements,
+         images: Vec::new(),
          mode: ThemeMode::Dark,
          generation: 1,
       })));
@@ -1448,23 +1454,29 @@ mod tests {
             .map(|index| place(index, 4, added))
             .collect::<Vec<_>>()
       };
-      assert_eq!(places([false; 2]), [
+      assert_eq!(places([0; 2]), [
          Some((1, 4)),
          Some((2, 4)),
          Some((3, 4)),
          Some((4, 4))
       ]);
-      assert_eq!(places([true, false]), [
+      assert_eq!(places([1, 0]), [
          None,
          Some((1, 3)),
          Some((2, 3)),
          Some((3, 3))
       ]);
-      assert_eq!(places([true, true]), [
+      assert_eq!(places([1, 1]), [
          None,
          Some((1, 2)),
          Some((2, 2)),
          None
+      ]);
+      assert_eq!(places([2, 0]), [
+         None,
+         None,
+         Some((1, 2)),
+         Some((2, 2))
       ]);
    }
 }

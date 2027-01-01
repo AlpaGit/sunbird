@@ -92,6 +92,7 @@ mod layout;
 pub mod lens;
 #[cfg(x86_desktop)]
 mod gray;
+mod image;
 mod paint;
 mod path;
 mod region;
@@ -112,7 +113,10 @@ use std::{
       self,
       AssertUnwindSafe,
    },
-   path::Path,
+   path::{
+      Path,
+      PathBuf,
+   },
    ptr::NonNull,
    rc::Rc,
    sync::{
@@ -224,10 +228,11 @@ static PUBLISHED: Mutex<Published> = Mutex::new(Published {
    read:     None,
    elements: None,
    fonts:    Vec::new(),
+   images:   Vec::new(),
    new:      false,
 });
 
-/// The newest rules `apply` was given, and the font files they bring.
+/// The newest rules `apply` was given, and the files they bring.
 struct Published {
    /// Identical rules in different folders can reference different fonts.
    folder:   String,
@@ -236,6 +241,8 @@ struct Published {
    elements: Option<Arc<Elements>>,
    /// Empty until the files are read.
    fonts:    Fonts,
+   /// Empty until the files are read.
+   images:   image::Images,
    /// Not yet taken by a flush.
    new:      bool,
 }
@@ -537,7 +544,10 @@ fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
       ),
       (&layout::SVG, ending(Target::Svg)),
       (glyph, ending(Target::Text) || gradient::wanted()),
-      (picture, ending(Target::Image) || graying() || lens),
+      (
+         picture,
+         ending(Target::Image) || graying() || lens || sheet.is_some_and(image::wanted),
+      ),
       (svg, ending(Target::Icon)),
       // The server row turns its markers there.
       // Header icons and the message box measure their bounds here.
@@ -637,6 +647,7 @@ pub fn apply(elements: Option<&Arc<Elements>>, file: &str, home: Option<&Path>) 
    }
    published.elements = elements.cloned();
    published.fonts = Vec::new();
+   published.images = Vec::new();
    published.new = true;
    drop(published);
    let Some(elements) = elements.filter(|elements| {
@@ -644,6 +655,7 @@ pub fn apply(elements: Option<&Arc<Elements>>, file: &str, home: Option<&Path>) 
          .faces
          .iter()
          .any(|face| matches!(face.src, Src::Url(_)))
+         || !elements.images().is_empty()
    }) else {
       return;
    };
@@ -654,6 +666,7 @@ pub fn apply(elements: Option<&Arc<Elements>>, file: &str, home: Option<&Path>) 
    );
    let read = move || {
       let fonts = fonts(&elements.faces, &file, home.as_deref());
+      let (images, bytes) = image::read(&elements, &file, home.as_deref());
       let mut published = PUBLISHED.lock().unwrap_or_else(PoisonError::into_inner);
       if published
          .elements
@@ -661,7 +674,9 @@ pub fn apply(elements: Option<&Arc<Elements>>, file: &str, home: Option<&Path>) 
          .is_some_and(|now| Arc::ptr_eq(now, &elements))
       {
          published.fonts = fonts;
+         published.images = images;
          published.new = true;
+         crate::icons::set_images(bytes);
          drop(published);
          crate::mana_theme::request_apply();
       }
@@ -670,30 +685,32 @@ pub fn apply(elements: Option<&Arc<Elements>>, file: &str, home: Option<&Path>) 
    if cfg!(test) {
       read();
    } else if let Err(err) = std::thread::Builder::new()
-      .name("sunbird-fonts".into())
+      .name("sunbird-theme-files".into())
       .spawn(read)
    {
-      log::warn!("element rules: no thread to read a theme's fonts: {err}");
+      log::warn!("element rules: no thread to read a theme's files: {err}");
    }
+}
+
+/// The file theme `file` names `url`, when it is inside the theme's folder.
+fn contained(url: &str, file: &str, home: Option<&Path>) -> Option<PathBuf> {
+   let themes = home?.join("themes").canonicalize().ok()?;
+   let folder = file.split_once('/').map_or("", |(folder, _)| folder);
+   let base = themes.join(folder);
+   if !base.starts_with(&themes) || Path::new(url).is_absolute() {
+      return None;
+   }
+   let path = fs::canonicalize(base.join(url)).ok()?;
+   path.starts_with(&base).then_some(path)
 }
 
 /// Reads the font files of `faces`, those inside the themes folder. None is
 /// taken back: Discord keeps the fonts it looked up, and may look for their
 /// family again.
 fn fonts(faces: &[Face], file: &str, home: Option<&Path>) -> Fonts {
-   let themes = home.and_then(|home| home.join("themes").canonicalize().ok());
-   let contained = |url: &str| {
-      let themes = themes.as_deref()?;
-      let folder = file.split_once('/').map_or("", |(folder, _)| folder);
-      let base = themes.join(folder);
-      if !base.starts_with(themes) || Path::new(url).is_absolute() {
-         return None;
-      }
-      let path = fs::canonicalize(base.join(url)).ok()?;
-      path.starts_with(&base).then_some(path)
-   };
    let families = |url: &str| {
-      let path = contained(url).ok_or_else(|| format!("no font file {url} in the themes folder"))?;
+      let path = contained(url, file, home)
+         .ok_or_else(|| format!("no font file {url} in the themes folder"))?;
       crate::gpui_font::load(&path)
    };
    faces
@@ -721,6 +738,7 @@ pub fn flush(mode: ThemeMode) -> bool {
 struct Flushed {
    elements:   Option<Arc<Elements>>,
    fonts:      Fonts,
+   images:     image::Images,
    /// What the last flush put in effect, which `off` may have taken since.
    showing:    Option<(Arc<Elements>, ThemeMode)>,
    generation: u64,
@@ -737,10 +755,12 @@ impl Flushed {
       let taken = {
          let mut published = PUBLISHED.lock().unwrap_or_else(PoisonError::into_inner);
          std::mem::take(&mut published.new)
-            .then(|| (published.elements.clone(), published.fonts.clone()))
+            .then(|| (published.elements.clone(), published.fonts.clone(), published.images.clone()))
       };
-      let taken = taken.is_some_and(|(elements, fonts)| {
-         (self.elements, self.fonts) = (elements, fonts);
+      let mut pictured = false;
+      let taken = taken.is_some_and(|(elements, fonts, images)| {
+         pictured = self.images != images;
+         (self.elements, self.fonts, self.images) = (elements, fonts, images);
          self.fonts(self.elements.as_deref())
       });
       let handed = match crate::gpui_font::add_loaded() {
@@ -777,7 +797,9 @@ impl Flushed {
       }
       let showing = self.elements.clone().filter(|_| why.is_none());
       let same = match (&self.showing, &showing) {
-         (Some((before, was)), Some(now)) => Arc::ptr_eq(before, now) && *was == mode,
+         (Some((before, was)), Some(now)) => {
+            Arc::ptr_eq(before, now) && *was == mode && !pictured
+         },
          (None, None) => true,
          _ => false,
       };
@@ -809,6 +831,7 @@ impl Flushed {
       IN_EFFECT.set(showing.map(|elements| {
          Rc::new(InEffect {
             elements,
+            images: self.images.clone(),
             mode,
             generation,
          })
@@ -1027,6 +1050,7 @@ impl Hook {
 /// The rules of the mode in effect.
 struct InEffect {
    elements:   Arc<Elements>,
+   images:     image::Images,
    mode:       ThemeMode,
    /// Counts what the flush put in effect, for what is kept per sheet.
    generation: u64,
@@ -1136,6 +1160,7 @@ mod tests {
          read:     None,
          elements: None,
          fonts:    Vec::new(),
+         images:   Vec::new(),
          new:      true,
       };
       flush(ThemeMode::Dark);

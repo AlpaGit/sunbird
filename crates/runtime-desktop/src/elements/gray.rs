@@ -25,6 +25,11 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
    }
 }
 
+/// The two `&Bounds` among the arguments of `paint_image`.
+pub fn bounds() -> Option<[usize; 2]> {
+   PICTURE.get().map(|picture| picture.bounds)
+}
+
 pub fn supported() -> bool {
    PICTURE.get().is_some()
 }

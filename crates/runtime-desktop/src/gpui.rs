@@ -2886,6 +2886,16 @@ pub fn image_any(source: &str, width: f32, height: f32, radius: f32) -> Option<R
 
 /// [`image_any`] taking encoded [`gpui_px`] or [`gpui_rems`] lengths.
 fn image_sized(source: &str, width: u64, height: u64, radius: u64) -> Option<RawAnyElement> {
+   image_styled(source, |s| {
+      s.length(s.at.size[0], width);
+      s.length(s.at.size[1], height);
+      s.lengths(&s.at.corner_radii, radius);
+      s.float(s.at.flex_shrink, 0.0);
+   })
+}
+
+/// An `img(source)`, read as [`image_any`] does, with `style` written.
+pub fn image_styled(source: &str, style: impl FnOnce(&Style)) -> Option<RawAnyElement> {
    let sym = SYMBOLS.get()?;
    let img = IMG.get()?;
    let mut built = RawImg::zeroed();
@@ -2905,22 +2915,18 @@ fn image_sized(source: &str, width: u64, height: u64, radius: u64) -> Option<Raw
    // SAFETY: the `Img`'s boxed `StyleRefinement`, at the offset decoded from
    // `Img` style setters, which the locator bounds by the `Img`'s size and
    // `locate_img` by `IMG_CAP`.
-   let style = unsafe {
+   let ptr = unsafe {
       built
          .as_mut_ptr()
          .add(img.style_box)
          .cast::<*mut u8>()
          .read_unaligned()
    };
-   if !style.is_null() {
-      let s = Style {
-         ptr: style,
-         at:  &sym.layout.style,
-      };
-      s.length(s.at.size[0], width);
-      s.length(s.at.size[1], height);
-      s.lengths(&s.at.corner_radii, radius);
-      s.float(s.at.flex_shrink, 0.0);
+   if !ptr.is_null() {
+      style(&Style {
+         ptr,
+         at: &sym.layout.style,
+      });
    }
    let mut any = MaybeUninit::<RawAnyElement>::uninit();
    // SAFETY: moves the `Img` into a 32-byte `AnyElement`.

@@ -9,6 +9,7 @@
 use std::{
    collections::HashMap,
    sync::{
+      Arc,
       LazyLock,
       OnceLock,
       PoisonError,
@@ -51,6 +52,23 @@ static ORIG_LOAD: OnceLock<AssetLoadFn> = OnceLock::new();
 type Icons = HashMap<&'static str, Box<[u8]>>;
 
 static ICONS: LazyLock<RwLock<Icons>> = LazyLock::new(|| RwLock::new(HashMap::new()));
+
+const IMAGES: &str = "sunbird/images/";
+/// A theme's background images by asset path.
+pub type ThemeImages = Vec<(String, Arc<[u8]>)>;
+
+static THEME_IMAGES: RwLock<ThemeImages> = RwLock::new(Vec::new());
+
+/// The asset path `bytes` have as a theme's image, named for its contents, as
+/// GPUI keeps the picture of a path it decoded once.
+pub fn image_path(bytes: &[u8]) -> String {
+   format!("{IMAGES}{:016x}", fnv1a(bytes))
+}
+
+/// Serves `images` at their [`image_path`]s, in place of the theme's before.
+pub fn set_images(images: ThemeImages) {
+   *THEME_IMAGES.write().unwrap_or_else(PoisonError::into_inner) = images;
+}
 
 /// Whether plugin icons can be loaded and drawn.
 pub fn ready() -> bool {
@@ -260,6 +278,11 @@ unsafe extern "C" fn load_detour(sret: *mut Loaded, path: *const u8, len: usize)
          unsafe { sret.write(owned) };
          return sret;
       }
+      if let Some(owned) = text.filter(|path| path.starts_with(IMAGES)).and_then(copy_image) {
+         // SAFETY: `sret` is the loader's result slot.
+         unsafe { sret.write(owned) };
+         return sret;
+      }
       if let Some(path) = text.filter(|path| path.starts_with(PREFIX))
          && let Some(owned) = copy_icon(path)
       {
@@ -290,6 +313,16 @@ fn copy_icon(path: &str) -> Option<Loaded> {
       .get(path)?
       .clone();
    copy_bytes(&svg)
+}
+
+/// The theme's image at `path` in a fresh `Vec` from Discord's allocator.
+fn copy_image(path: &str) -> Option<Loaded> {
+   let bytes = THEME_IMAGES
+      .read()
+      .unwrap_or_else(PoisonError::into_inner)
+      .iter()
+      .find_map(|(known, bytes)| (known == path).then(|| Arc::clone(bytes)))?;
+   copy_bytes(&bytes)
 }
 
 /// `bytes` in a fresh `Vec` from Discord's allocator.

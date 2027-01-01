@@ -20,6 +20,9 @@ pub enum Prop {
    /// The color of a solid background Discord set itself, its alpha times
    /// the tint's.
    BackgroundTint(Color),
+   /// A picture covering a container under its children: the file its `url()`
+   /// names, relative to the theme file.
+   BackgroundImage(String),
    TextColor(Color),
    BorderColor(Color),
    /// A length on one side or corner, numbered from 0: top, right, bottom,
@@ -225,6 +228,7 @@ pub(crate) fn declaration(name: &str, text: &str) -> Result<Vec<Prop>, String> {
    let prop = match name {
       "background" | "background-color" => Prop::Background(color(one()?)?),
       "background-tint" => Prop::BackgroundTint(color(one()?)?),
+      "background-image" => Prop::BackgroundImage(url(text)?),
       "color" => Prop::TextColor(color(one()?)?),
       "border-color" => Prop::BorderColor(color(one()?)?),
       "border" => {
@@ -289,6 +293,16 @@ pub(crate) fn declaration(name: &str, text: &str) -> Result<Vec<Prop>, String> {
       _ => return Err(format!("unknown property {name:?}")),
    };
    Ok(vec![prop])
+}
+
+/// The file of a quoted `url()`.
+fn url(text: &str) -> Result<String, String> {
+   text
+      .strip_prefix("url(")
+      .and_then(|rest| rest.strip_suffix(')'))
+      .and_then(quoted)
+      .map(str::to_owned)
+      .ok_or_else(|| "background-image is one url(\"file\"), quoted".to_owned())
 }
 
 /// `gap` and `overflow` given an axis each, and their one-axis forms: `gap`'s
@@ -424,6 +438,7 @@ pub(crate) const fn accepts(target: Target, block: Block, prop: &Prop) -> bool {
    use Prop::{
       AxisGap,
       Background,
+      BackgroundImage,
       BackgroundTint,
       BorderColor,
       Content,
@@ -445,7 +460,9 @@ pub(crate) const fn accepts(target: Target, block: Block, prop: &Prop) -> bool {
    let font = matches!(prop, FontFamily(_) | FontSize(_) | FontWeight(_) | LineHeight(_));
    match (target, block) {
       (Target::Div, Block::Set) => !font && !matches!(prop, Content(_)),
-      (Target::Div, Block::Hover) => !font && !matches!(prop, Content(_) | Prop::Region(_)),
+      (Target::Div, Block::Hover) => {
+         !font && !matches!(prop, Content(_) | BackgroundImage(_) | Prop::Region(_))
+      },
       (Target::Svg, Block::Set) => {
          matches!(prop, TextColor(_) | Size(Sizes::Size, ..) | Prop::Opacity(_) | Hidden)
       },
@@ -535,6 +552,15 @@ mod tests {
    }
 
    #[test]
+   fn a_background_image_is_a_quoted_file() {
+      for text in ["url(\"pics/my sky.jpg\")", "url('pics/my sky.jpg')"] {
+         assert_eq!(declaration("background-image", text).expect(text), vec![
+            Prop::BackgroundImage("pics/my sky.jpg".to_owned())
+         ]);
+      }
+   }
+
+   #[test]
    fn what_a_declaration_cannot_say_is_refused_with_why() {
       for (name, text, why) in [
          ("font-family", "monospace", "in quotes"),
@@ -548,6 +574,8 @@ mod tests {
          ("overflow", "scroll", "visible, clip or hidden"),
          ("border", "1px dashed #333", "solid"),
          ("opacity", "1px", "0 to 1"),
+         ("background-image", "url(sky.png)", "quoted"),
+         ("background-image", "linear-gradient(#000, #fff)", "one url"),
          ("font-weight", "500px", "1 to 1000"),
          ("content", "attr(title)", "quoted line"),
          ("background", "rgb(1, 2)", "not a color"),

@@ -11,7 +11,7 @@ On desktop, `url("fonts/Display.ttf")` in `Dawn/theme.css` loads
 
 On desktop and mobile, import a ZIP from a file or link. Put the theme files
 together at the archive root or inside one folder. Sunbird copies them and
-their TTF, OTF and TTC fonts and PNG and JPEG images into a new folder.
+their TTF, OTF and TTC fonts and PNG, JPEG and WebP images into a new folder.
 Importing again keeps both copies. ZIP imports receive no automatic updates.
 The limits
 are 256 entries, 32 MiB compressed, 64 MiB extracted and 1 MiB per theme file.
@@ -83,6 +83,8 @@ The debug shell records the IDs of the containers Discord lays out, and DevTools
 |---|---|---|
 | `background: #16181d`, `background: rgb(22 24 29 / 50%)` | yes | any color the token reader reads |
 | `background-tint: #ffffff20` | yes | the color of a solid background Discord set itself, its alpha times the tint's, whatever rules set before: the hover and selection fills Discord's components draw keep their states and fades. On a container or `::box` |
+| `background-image: url("sky.jpg")` | yes | on a container: a PNG, JPEG or WebP of up to 32 MiB in the theme's folder, drawn under what is inside the container and over its own background, covering it like `background-size: cover`. `#workspace` is the whole window; make the surfaces over it translucent. On Windows and Linux on x86-64 |
+| `background-image: url(sky.jpg)`, `background-image: linear-gradient(#000, #fff)` | no | one quoted `url()` |
 | `color: #fff` | yes | on a container, also the text painted inside it, unless its `:hover` sets a color; on `svg`, the icon |
 | `border: 2px solid #333`, `border: 1px solid rgb(83, 96, 121)` | yes | solid only |
 | `border-color: #333`, `border-top-width: 0`, `border-width: 1px 0` | yes | |

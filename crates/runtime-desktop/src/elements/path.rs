@@ -141,8 +141,9 @@ pub struct Frame {
    pub div:    usize,
    /// Every name on its path.
    pub names:  NameSet,
-   /// Whether a `::before` and an `::after` were added to its children.
-   pub added:  [bool; 2],
+   /// How many children were added first, a background image and a
+   /// `::before`, and last, an `::after`.
+   pub added:  [usize; 2],
 }
 
 /// The deepest path read.

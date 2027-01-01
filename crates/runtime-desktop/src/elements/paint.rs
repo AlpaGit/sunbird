@@ -185,6 +185,13 @@ unsafe fn repaint(kind: usize, x: &mut [usize; INTS]) {
       // SAFETY: the caller's arguments of `paint_image`.
       unsafe { super::gray::paint(stack, x) };
    }
+   if kind == IMAGE
+      // SAFETY: the window being painted.
+      && let Some(stack) = FOUND.get().and_then(|found| unsafe { found.stack(window) })
+   {
+      // SAFETY: the caller's arguments of `paint_image`.
+      unsafe { super::image::paint(stack, x) };
+   }
    let wanted = |sheet: &Sheet| sheet.index.any_ending_in(ENDINGS[kind]);
    let (Some(sheet), Some(found)) = (sheet(wanted), FOUND.get()) else {
       return;
