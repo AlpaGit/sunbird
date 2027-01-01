@@ -358,6 +358,11 @@ unsafe fn lay_out_row(window: usize, div: *mut u8, edge: usize, px: f32) {
    let Some((interactivity, name, stack)) = (unsafe { own_name(window, div) }) else {
       return;
    };
+   if name == crate::rail_row::RAIL {
+      // SAFETY: the caller's live Div, whose children are not laid out yet.
+      unsafe { crate::rail_row::hold_row(div) };
+      return;
+   }
    let in_row = || {
       stack
          .names(0)
@@ -371,7 +376,10 @@ unsafe fn lay_out_row(window: usize, div: *mut u8, edge: usize, px: f32) {
       return;
    };
    if name != BODY {
-      crate::rail_row::fit_button(name, &style);
+      // SAFETY: the caller's Div has not laid out its children yet.
+      if !unsafe { crate::rail_row::turn_zone(name, div, &style) } {
+         crate::rail_row::fit_button(name, &style);
+      }
       return;
    }
    let field = style.at.padding[edge];
