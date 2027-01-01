@@ -281,12 +281,19 @@ scenario!(
       ] {
          app.pick(1);
          app.dm_section(DmSectionEvent::ContextMenu(id.clone()));
-         let secs = app.dm_list().unwrap().sections;
-         assert_eq!([&secs[0].id, &secs[1].id], expected);
+         app.wait_until("moving the category", |app| {
+            app.dm_list()
+               .unwrap()
+               .sections
+               .iter()
+               .map(|s| &s.id)
+               .eq(expected)
+         });
       }
 
       app.pick(0);
       app.dm_section(DmSectionEvent::ContextMenu(first_id));
+      app.wait_until("opening the category editor", plugin_harness::App::has_page);
       let edit = app.page();
       assert_eq!(edit.title(), "Edit Category");
       edit.type_text(0, "VIP");
