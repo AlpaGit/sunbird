@@ -2809,6 +2809,58 @@ fn spotify_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<
    Ok(object)
 }
 
+#[cfg(all(windows, x86_desktop))]
+fn add_selection_button<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   options: &Object<'js>,
+) -> rquickjs::Result<Function<'js>> {
+   static NEXT: AtomicU64 = AtomicU64::new(1);
+   let icon: String = options.get("icon")?;
+   let icon = if icon.starts_with("data:") {
+      IconSpec::Url(icon)
+   } else if icon.contains("<svg") {
+      IconSpec::Svg(icon)
+   } else {
+      IconSpec::Mana(icon)
+   };
+   let press = options.get::<_, Function<'js>>("onPress")?;
+   let id = NEXT.fetch_add(1, Ordering::Relaxed);
+   let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+      if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
+         registry.selections.borrow_mut().remove(&id);
+      }
+      crate::selection::remove(id);
+   })?;
+   if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
+      crate::selection::add(id, &icon)
+         .map_err(|_| Exception::throw_type(ctx, "expected a Mana icon, SVG or PNG data URL"))?;
+      registry.selections.borrow_mut().insert(id, (plugin.to_owned(), press));
+   }
+   Ok(remove)
+}
+
+#[cfg(all(windows, x86_desktop))]
+pub fn press_selection(id: u64, text: String) {
+   let Some(engine) = phoenix_runtime::engine() else {
+      return;
+   };
+   engine.with(|ctx| {
+      let Some((plugin, press)) = ctx
+         .userdata::<Desktop<'_>>()
+         .and_then(|registry| registry.selections.borrow().get(&id).cloned())
+      else {
+         return;
+      };
+      let Ok(arg) = Object::new(ctx.clone()) else {
+         return;
+      };
+      if arg.set("text", text).is_ok() && press.call::<_, Value<'_>>((arg,)).catch(&ctx).is_err() {
+         log::error!("[{plugin}] addSelectionButton onPress failed");
+      }
+   });
+}
+
 /// `phoenix.ui.addHeaderButton`: a button after the member list toggle in the
 /// channel header toolbar. `update` changes its icon or label.
 fn add_header_button<'js>(
@@ -4176,6 +4228,16 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
 
    // Graceful no-op shims for remaining mobile UI-op surfaces so cross-platform
    // plugins load without throwing on desktop.
+   #[cfg(all(windows, x86_desktop))]
+   if crate::selection::ready() {
+      let owner = plugin.to_owned();
+      ui.set(
+         "addSelectionButton",
+         Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
+            add_selection_button(&ctx, &owner, &options)
+         })?,
+      )?;
+   }
    let header_owner = plugin.to_owned();
    ui.set(
       "addHeaderButton",

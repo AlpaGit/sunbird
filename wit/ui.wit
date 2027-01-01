@@ -598,6 +598,9 @@ interface ui {
    /// Linux only, since phones have a button for it, and `failed` for a channel with no message
    /// drawn. Discord records nothing for an account it offers no recorder to.
    record-voice-message: func(channel: snowflake) -> result<_, ui-error>;
+   /// Windows desktop. Shows the icon beside a message selection. Only a press sends
+   /// `submit` to `tag` with up to 5000 UTF-8 bytes. Use a Mana icon, SVG or PNG data URL.
+   add-selection-button: func(tag: u32, icon: icon) -> result<mounted, ui-error>;
    /// Sends `press` to `tag` when `shortcut` is pressed while Discord is focused, which Discord then
    /// never sees. Desktop only.
    add-shortcut: func(tag: u32, shortcut: shortcut) -> result<mounted, ui-error>;

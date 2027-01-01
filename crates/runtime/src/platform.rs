@@ -1617,6 +1617,11 @@ pub trait Platform: Sync {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
+   /// Shows a button beside selected message text until unmounted.
+   fn add_selection_button(&self, _id: u64, _icon: &IconSpec) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
    /// Takes `shortcut` from Discord as wasm shortcut `id`. A press reaches
    /// [`crate::wasm_button_pressed`].
    fn add_shortcut(&self, _id: u64, _shortcut: ShortcutSpec) -> Result<(), UiRefusal> {

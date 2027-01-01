@@ -491,6 +491,9 @@ pub static ACTIVE_BADGE: Locator<(usize, usize)> =
    Locator::new("badge::collect_accounts", |ix| locate::badge::collect_accounts(ix));
 pub static SELECTABLE: Locator<Selectable> =
    Locator::new("selectable::selectable", |ix| selectable::selectable(ix));
+#[cfg(all(windows, x86_desktop))]
+pub static WORKSPACE_SELECTION: Locator<(usize, usize)> =
+   Locator::new("selectable::workspace_selection", |ix| selectable::workspace_selection(ix));
 pub static SELECTION_COPY: Locator<usize> =
    Locator::new("selectable::copy_selection", |ix| selectable::copy_selection(ix));
 pub static RAIL_LIST: Locator<List> = Locator::new("rail::list", |ix| rail::list(ix));
@@ -694,6 +697,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &ACTIVE_BADGE,
       &SELECTABLE,
       &SELECTION_COPY,
+      #[cfg(all(windows, x86_desktop))]
+      &WORKSPACE_SELECTION,
       &RAIL_ITEM,
       &RAIL_FOLDERS,
       &RAIL_TOOLTIPS,

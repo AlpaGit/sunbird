@@ -136,6 +136,8 @@ pub struct Desktop<'js> {
    pub double_taps:      RefCell<Vec<(u64, String, Function<'js>)>>,
    /// `phoenix.ui.onEvent("rowClick")` handlers by id and plugin.
    pub row_clicks:       RefCell<Vec<(u64, String, Function<'js>)>>,
+   #[cfg(all(windows, x86_desktop))]
+   pub selections:       RefCell<HashMap<u64, (String, Function<'js>)>>,
    /// `phoenix.ui.addHeaderButton` handlers by id and plugin.
    pub header_buttons:   RefCell<Vec<(u64, String, Function<'js>)>>,
    /// `phoenix.ui.addComposerButton` presses by id and plugin.
@@ -268,6 +270,14 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    registry.double_taps.borrow_mut().retain(|(_, plugin, _)| plugin != name);
    registry.row_clicks.borrow_mut().retain(|(_, plugin, _)| plugin != name);
    ui::refresh_row_clicks(&registry);
+
+   #[cfg(all(windows, x86_desktop))]
+   registry.selections.borrow_mut().retain(|id, (plugin, _)| {
+      if plugin == name {
+         crate::selection::remove(*id);
+      }
+      plugin != name
+   });
 
    registry
       .header_buttons

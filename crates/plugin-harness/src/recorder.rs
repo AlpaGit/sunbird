@@ -40,6 +40,7 @@ use phoenix_runtime::{
    HeldKeys,
    Here,
    Holding,
+   IconSpec,
    ImageLens,
    Look,
    LookError,
@@ -1290,6 +1291,12 @@ impl Platform for Recorder {
          Host::desktop_ui,
       )?;
       self.with(|state| state.icons.push((id, folder, url.to_owned())));
+      Ok(())
+   }
+
+   fn add_selection_button(&self, id: u64, icon: &IconSpec) -> Result<(), UiRefusal> {
+      self.asked(format!("add_selection_button {id} {icon:?}"), Host::windows_ui)?;
+      self.keep(format!("button {id}"));
       Ok(())
    }
 

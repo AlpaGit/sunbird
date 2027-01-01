@@ -3761,6 +3761,15 @@ impl Guest {
          platform.add_shortcut(id, spec).map_err(refusal)?;
          Mounted::Shortcut(id)
       };
+      self.hold_control(id, tag, mounted)
+   }
+
+   fn hold_control(
+      &mut self,
+      id: u64,
+      tag: u32,
+      mounted: Mounted,
+   ) -> Result<Resource<Mounted>, ui::UiError> {
       lock(&MOUNTS).insert(id, Mount {
          session: self.session.clone(),
          tag,
@@ -3852,6 +3861,19 @@ impl ui::Host for Guest {
       shortcut: ui::Shortcut,
    ) -> Result<Resource<Mounted>, ui::UiError> {
       self.mount_shortcut(tag, shortcut, false)
+   }
+
+   fn add_selection_button(
+      &mut self,
+      tag: u32,
+      icon: Icon,
+   ) -> Result<Resource<Mounted>, ui::UiError> {
+      let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+      let id = next_id();
+      platform
+         .add_selection_button(id, &icon.into())
+         .map_err(refusal)?;
+      self.hold_control(id, tag, Mounted::Button(id))
    }
 
    fn add_double_tap(&mut self, tag: u32) -> Result<Resource<Mounted>, ui::UiError> {
@@ -4270,6 +4292,11 @@ pub fn pressed(id: u64, channel: Option<u64>) {
       Some((plugin, key)) => crate::press(&plugin, &key),
       None => send_mounted(id, None, UiEvent::Press, channel),
    }
+}
+
+/// A press of a selection button submits the text to its owner.
+pub fn selection_pressed(id: u64, text: String) {
+   send_mounted(id, None, UiEvent::Submit(text), None);
 }
 
 /// The slots `plugin` has a button in.

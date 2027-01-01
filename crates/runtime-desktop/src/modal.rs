@@ -4013,6 +4013,13 @@ unsafe extern "C" fn overlay_render_detour(
       // Before the page is built, so this frame draws where the pointer is.
       let sliding = crate::slider::step();
       let dm_dragging = crate::dm_list::step_drag();
+      #[cfg(all(windows, x86_desktop))]
+      if !IN_SETTINGS.load(Ordering::Acquire) && !is_open() && !app.is_null() {
+         // SAFETY: Workspace is the receiver after sret, and its context lends this App.
+         if let Some(row) = unsafe { crate::selection::build(a1 as *const c_void, window, app) } {
+            push_overlay(sret, row);
+         }
+      }
       push_modal(sret, window, cx);
       if sliding || dm_dragging {
          schedule_next_frame(window, app);

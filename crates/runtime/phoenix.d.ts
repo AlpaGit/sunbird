@@ -2031,6 +2031,13 @@ declare namespace Phoenix {
     /// with `label` as its tooltip and `icon` mapped to Mana's icon of that name
     /// (`res://ic_mana_panel_open` is `PanelOpen`); `tint` is ignored.
     addHeaderButton(options: ButtonOptions): ButtonRemover;
+    /// Windows desktop. Shows an icon after a drag or multi-click selects message text.
+    /// Only a press delivers the text (up to 5000 UTF-8 bytes). Call the remover to take it down.
+    addSelectionButton?(options: {
+      /// Mana icon name, inline SVG or base64 PNG data URL (up to 96x96). Drawn in the text color.
+      icon: string;
+      onPress(selection: { text: string }): void;
+    }): () => void;
     /// In the message box, left of the emoji button. On Desktop Phoenix too when `icon` is SVG
     /// source, drawn in the bar's icon color, or in `tint` while it is set; a `res://` icon shows
     /// `label` instead.

@@ -226,6 +226,68 @@ pub fn copy_selection(ix: &Index<'_>) -> Found<usize> {
       .map(|copy| copy.start)
 }
 
+/// Workspace's selected clipboard item and its destructor.
+///
+/// Copy builds an item from one region. The workspace tries that builder on
+/// each region, and its can-copy predicate drops the result without writing it.
+pub fn workspace_selection(ix: &Index<'_>) -> Found<(usize, usize)> {
+   let copy = ix.func(copy_selection(ix)?)?;
+   let region = ix.func(*copy.calls().first().ok_or("no selection builder")?)?;
+   let workspace = region
+      .callers()
+      .filter(|f| f.start != copy.start)
+      .one("workspace selection")?;
+   let mut drops = Vec::new();
+   for caller in workspace.callers().iter() {
+      for ops in caller.steps().array_windows::<6>() {
+         if let [
+            Op::Call(read),
+            Op::CmpMem {
+               offset: 0,
+               size: 8,
+               value: u64::MAX,
+               ..
+            },
+            Op::Branch(_),
+            Op::Offset { .. },
+            Op::Call(drop),
+            Op::Imm { value: 1, .. },
+         ] = ops.map(|step| step.op)
+            && read == workspace.start
+         {
+            drops.push(drop);
+         }
+      }
+   }
+   let drop = crate::one("selection drop", &drops)?;
+   // The single text entry starts with tag 0, a String and absent metadata.
+   // The constructor moves the String's length to byte 24.
+   for callee in region.calls() {
+      let Ok(make) = ix.func(callee) else { continue };
+      let steps = make.steps();
+      if steps.array_windows::<5>().any(|w| {
+         matches!(
+            w.map(|step| step.op),
+            [Op::Store { value: Value::Imm(0), offset: 0, base, size: 8 },
+             Op::Store { value: Value::Imm(u64::MAX), offset: 32, base: meta, size: 8 },
+             Op::Store { value: Value::Imm(1), offset: 0, base: vec, size: 8 },
+             Op::Store { value: Value::Reg(data), offset: 8, base: ptr, size: 8 },
+             Op::Store { value: Value::Imm(1), offset: 16, base: len, size: 8 }]
+            if base == meta && base == data && vec == ptr && vec == len
+         )
+      }) && steps.iter().any(|s| {
+         matches!(s.op, Op::Store {
+            offset: 24,
+            size: 8,
+            ..
+         })
+      }) {
+         return Ok((workspace.start, drop));
+      }
+   }
+   Err("selection text entry layout not found".to_owned())
+}
+
 fn arg(ix: &Index<'_>, index: usize) -> Found<Reg> {
    ix.isa
       .arg(index)

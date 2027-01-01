@@ -131,6 +131,8 @@ mod rows;
 mod safe_mode;
 mod scrolling;
 mod selectable;
+#[cfg(all(windows, x86_desktop))]
+mod selection;
 mod server_icon;
 mod server_list;
 mod server_tooltip;
@@ -612,6 +614,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("modal_dismiss", || modal::install_dismiss(&ix));
    if X86_CODE {
       selectable::install(&ix);
+      #[cfg(all(windows, x86_desktop))]
+      selection::install(&ix);
       scrolling::install(&ix);
       edge_scroll::install(&ix);
    }
@@ -1283,6 +1287,8 @@ impl Platform for Desktop {
          Some(MountSlot::HeaderActions) => toolbar::remove(id),
          Some(MountSlot::ServerList) => server_list::remove(&[id]),
          Some(MountSlot::GifPicker) => gif_picker::remove(id),
+         #[cfg(all(windows, x86_desktop))]
+         None if selection::remove(id) => (),
          None => folder_icons::remove(id),
       }
    }
@@ -1293,6 +1299,11 @@ impl Platform for Desktop {
       } else {
          Err(UiRefusal::NotFoundInThisBuild)
       }
+   }
+
+   #[cfg(all(windows, x86_desktop))]
+   fn add_selection_button(&self, id: u64, icon: &IconSpec) -> Result<(), UiRefusal> {
+      selection::add(id, icon)
    }
 
    fn add_shortcut(&self, id: u64, mut shortcut: ShortcutSpec) -> Result<(), UiRefusal> {
