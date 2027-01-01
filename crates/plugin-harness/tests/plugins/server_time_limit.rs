@@ -171,6 +171,8 @@ scenario!(phones_add_the_open_server_only_when_asked, |app| {
       .iter()
       .position(|button| button.starts_with("Add "));
    app.page().press(add.expect("a button to add it"));
+   // Leave the server before saving so its new limit cannot start counting down.
+   let _ = app.dm().open();
    press(app, "Save");
    assert_eq!(left(app), "30m 00s left");
 });
