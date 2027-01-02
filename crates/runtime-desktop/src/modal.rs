@@ -2538,15 +2538,33 @@ unsafe extern "C" fn modal_button_callback(
    });
 }
 
-/// Runs the open modal's main action for Enter, as its primary button would:
-/// a field modal's submit, or a page's primary footer button. Pages holding a
-/// multiline field keep Enter for new lines. Returns whether it ran.
+/// Runs the open modal's main action for Enter, as its primary button would.
+/// The repeats of a `held` Enter run nothing, and stay with the modal that took
+/// the press, so they don't reach what it uncovers as it closes. Returns
+/// whether the key was taken.
 #[cfg_attr(
    not(any(x86_desktop, target_os = "macos")),
    expect(dead_code, reason = "only the GPUI key dispatch hook presses Enter")
 )]
-pub fn submit_on_enter(app: *mut c_void) -> bool {
-   let action = match active_modal().active.as_ref() {
+pub fn submit_on_enter(app: *mut c_void, held: bool) -> bool {
+   static TAKEN: AtomicBool = AtomicBool::new(false);
+   let action = enter_action();
+   if held {
+      return action.is_some() || TAKEN.load(Ordering::Relaxed);
+   }
+   TAKEN.store(action.is_some(), Ordering::Relaxed);
+   let Some(action) = action else {
+      return false;
+   };
+   let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_action(action, app)));
+   true
+}
+
+/// What Enter does in the open modal: a field modal's submit, or a page's
+/// primary footer button. Pages holding a multiline field keep Enter for new
+/// lines.
+fn enter_action() -> Option<ModalAction> {
+   Some(match active_modal().active.as_ref() {
       Some(ActiveModal::InstallUrl(inst)) if !matches!(inst.status, FieldStatus::Working(_)) => {
          ModalAction::SubmitInstallUrl
       },
@@ -2565,24 +2583,20 @@ pub fn submit_on_enter(app: *mut c_void) -> bool {
             } else {
                // A dialog that keeps its main action beside its field, as a
                // form does, still sends on Enter.
-               let Some((key, on_event)) = spec.sections.iter().find_map(|section| {
+               let (key, on_event) = spec.sections.iter().find_map(|section| {
                   match section {
                      ModalSection::Tree { root, on_event, .. } => {
                         Some((only_primary(root)?, Arc::clone(on_event)))
                      },
                      _ => None,
                   }
-               }) else {
-                  return false;
-               };
+               })?;
                ModalAction::PageButton(Arc::new(move || on_event(PageEvent::Pressed(key))))
             }
          }
       },
-      _ => return false,
-   };
-   let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_action(action, app)));
-   true
+      _ => return None,
+   })
 }
 
 /// The key of the one enabled primary button under `root`, if it has exactly
@@ -7445,6 +7459,67 @@ mod tests {
 
       super::clear_modal_selects();
       assert!(super::lookup_modal_action(id).is_none());
+   }
+
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   #[test]
+   fn a_held_enter_presses_the_dialog_once_and_nothing_under_it() {
+      use std::{
+         ptr,
+         sync::{
+            Arc,
+            atomic::{
+               AtomicUsize,
+               Ordering,
+            },
+            mpsc,
+         },
+         time::Instant,
+      };
+
+      use super::{
+         ActiveModal,
+         ModalButton,
+         ModalSection,
+         PageModalSpec,
+         active_modal,
+         page_work,
+         submit_on_enter,
+      };
+
+      let enter = |held| submit_on_enter(ptr::null_mut(), held);
+      let presses = Arc::new(AtomicUsize::new(0));
+      let count = Arc::clone(&presses);
+      let save = ModalButton {
+         label:    "Save".to_owned(),
+         icon:     None,
+         size:     None,
+         danger:   false,
+         primary:  true,
+         on_press: Arc::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+         }),
+      };
+      active_modal().open(
+         ActiveModal::Page {
+            id:   1,
+            spec: PageModalSpec {
+               title:    String::new(),
+               sections: vec![ModalSection::Footer(vec![save])],
+               frames:   Vec::new(),
+            },
+         },
+         Instant::now(),
+      );
+      assert!(enter(false) && enter(true));
+      let (done, worked) = mpsc::channel();
+      page_work(move || done.send(()).unwrap());
+      worked.recv().unwrap();
+      assert_eq!(presses.load(Ordering::Relaxed), 1);
+
+      active_modal().active = None;
+      assert!(enter(true));
+      assert!(!enter(false) && !enter(true));
    }
 
    #[test]

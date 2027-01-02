@@ -193,7 +193,7 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
       }
       let enter = key == b"enter";
       copy = ctrl && alt == 0 && shift == 0 && !extra_modifier && key == b"c";
-      if bare && enter && crate::modal::submit_on_enter(app) {
+      if bare && enter && crate::modal::submit_on_enter(app, held != 0) {
          // SAFETY: this call takes ownership of the same input the original would drop.
          unsafe { (DROP_EVENT.wait())(event) };
          return (false, true);
